@@ -35,8 +35,9 @@ static void module_init(Cpu *c, Module *m) {
     if (m->init) {
         LOG("  DT_INIT %llx\n", (unsigned long long)m->init);
         guest_call(c, m->init);
+    } else {
+        run_array(c, m->init_array, m->init_array_sz);
     }
-    run_array(c, m->init_array, m->init_array_sz);
     LOG("init %s complete\n", m->name);
 }
 
