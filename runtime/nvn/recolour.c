@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../game_addresses.h"
 #include "../hle.h"
 
 // Each recolouring option (one per Cosmetics row; dropping one = removing its line and its file)
@@ -185,6 +186,7 @@ static void load(void) {
 }
 
 int recolour_identify(const NvnTexture *t, uint64_t total) {
+    if (!game_is_zelda()) return -1;
     pthread_once(&g_once, load);
     uint32_t hsize[4] = {0};
     uint64_t hval[4] = {0};

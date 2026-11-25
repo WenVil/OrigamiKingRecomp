@@ -137,6 +137,10 @@ bool game_romfs_signature_ok(const GameVersion *v, const char *romfs_dir, char *
 
 const GameVersion *game_version(void) { return g_version; }
 
+bool game_is_zelda(void) {
+    return g_version && (!strcmp(g_version->key, "v1_0_0") || !strcmp(g_version->key, "v1_0_1"));
+}
+
 uint64_t game_romfs_bytes(const GameVersion *v) {
     if (!v) return 0;
     if (!strcmp(v->key, "v1_0_0")) return 6232003695ull;

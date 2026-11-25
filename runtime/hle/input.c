@@ -23,10 +23,6 @@
 extern uint64_t renderer_present_count(void);
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 void input_refresh_bindings(void);
-static bool is_zelda_game(void) {
-    const GameVersion *v = game_version();
-    return v && (!strcmp(v->key, "v1_0_0") || !strcmp(v->key, "v1_0_1"));
-}
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
 enum {
@@ -172,7 +168,7 @@ void input_led_poll(void) {
     }
     if (!led_capable) return;
     if (!g_settings.controller_light) { led_restore("off"); return; }
-    int max = 0, hp = game_in_play() ? cheats_link_health(&max) : -1;
+    int max = 0, hp = game_is_zelda() && game_in_play() ? cheats_link_health(&max) : -1;
     if (hp < 0 || max <= 0) { led_restore("not in play"); return; }
     uint64_t now = SDL_GetTicks();
     if (led_prev_hp >= 0 && hp < led_prev_hp && max == led_prev_max) led_hurt_ms = now;
@@ -881,7 +877,7 @@ static void fill_state(Cpu *c) {
         }
     }
     if (wheel_expired) recompute_keyboard();
-    bool zelda = is_zelda_game();
+    bool zelda = game_is_zelda();
     if (zelda) {
         extern void warp_game_tick(Cpu *c);
         warp_game_tick(c);  // game main thread, once per frame: apply a queued warp

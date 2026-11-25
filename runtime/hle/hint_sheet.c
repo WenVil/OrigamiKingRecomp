@@ -320,7 +320,7 @@ RT_ON_RESET(hint_sheet_reset) {  // (seed switch: the next seed may differ)
 // the Hint Sheet's? Its Items page slot (second of the bottom row) and the X / Y button holding item slot 0xd.
 // LARECOMP_LOG_BOTTLE_PANES=1 logs every bottle icon's position (finding slots).
 bool hint_sheet_icon_draw(const float *ui, uint32_t ui_size) {
-    if (!ui || ui_size < 24 * 4 || !hint_sheet_on()) return false;
+    if (!game_is_zelda() || !ui || ui_size < 24 * 4 || !hint_sheet_on()) return false;
     uint64_t ps = LD64(GA(PLAYER_STATUS_PTR));
     if (!ps || !(LD8(ps + 0xa9) & OWNED_BIT)) return false;
     float x = ui[19], y = ui[23];

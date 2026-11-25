@@ -46,6 +46,8 @@ bool game_version_select(const char *game_dir, char *why, size_t why_size);
 bool game_romfs_signature_ok(const GameVersion *v, const char *romfs_dir, char *why, size_t why_size);
 // The selected version (NULL before game_version_select).
 const GameVersion *game_version(void);
+// True when the active game is Link's Awakening (v1_0_0 / v1_0_1), gating Zelda-specific hooks.
+bool game_is_zelda(void);
 // The bytes of all the game's RomFS files in version v, summed (0: unknown). A copy with every file there but another
 // total has a damaged or changed file (issue #391). Only the totals ship.
 uint64_t game_romfs_bytes(const GameVersion *v);

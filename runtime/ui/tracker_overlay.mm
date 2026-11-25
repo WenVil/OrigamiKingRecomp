@@ -980,7 +980,7 @@ static bool map_page_shown(void) {
 }
 
 extern "C" bool tracker_overlay_wanted(void) {
-    if (!rando_seed_dir() || !g_settings.tracker || !map_page_shown()) return false;
+    if (!game_is_zelda() || !rando_seed_dir() || !g_settings.tracker || !map_page_shown()) return false;
     if (!g_loaded) load();
     return g_loaded > 0;
 }
@@ -1699,7 +1699,7 @@ static std::string level_dungeon(const char *lv) {  // Lv01TailCave -> D1, Lv10C
 }
 
 extern "C" bool tracker_dungeon_wanted(void) {
-    if (!rando_seed_dir() || !g_settings.tracker || !chaos_dgnmap_shown()) return false;
+    if (!game_is_zelda() || !rando_seed_dir() || !g_settings.tracker || !chaos_dgnmap_shown()) return false;
     if (!g_loaded) load();
     return g_loaded > 0 && !level_dungeon(chaos_current_level()).empty();
 }

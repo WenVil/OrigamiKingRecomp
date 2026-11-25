@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "../game_addresses.h"
 #include "../settings.h"
 
 uint64_t renderer_present_count(void);
@@ -41,6 +42,7 @@ void scene_size_log(bool composite, uint32_t sw, uint32_t sh, uint32_t w, uint32
 
 // The renderer found the scene composite (composite): mirror it?
 bool mirror_draw(bool composite) {
+    if (!game_is_zelda()) return false;
     if (composite) g_scene_frame = renderer_present_count();
     if (!g_settings.mirror_mode || !composite) return false;
     g_world_frame = renderer_present_count();
@@ -56,7 +58,7 @@ bool world_on_screen(void) {
 
 // The stick / d-pad swap left and right: mirror mode and the mirrored world on screen (this frame or the last two).
 bool mirror_input(void) {
-    return g_settings.mirror_mode && g_world_frame != ~0ull && renderer_present_count() - g_world_frame <= 2;
+    return game_is_zelda() && g_settings.mirror_mode && g_world_frame != ~0ull && renderer_present_count() - g_world_frame <= 2;
 }
 
 

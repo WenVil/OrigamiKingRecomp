@@ -102,6 +102,7 @@ static void level_pots(void) {
 
 // Cheap per-draw gate for the renderer: false when no item pot can be on screen.
 bool pot_glow_active(void) {
+    if (!game_is_zelda()) return false;
     if (g_npots < 0) load();
     if (!g_npots) return false;
     level_pots();
@@ -348,6 +349,7 @@ void pot_gold_tint(float tint[8]) {
 // True when the current level has item pots: their hidden item actors' 2D twinkle is drawn at a bogus spot
 // (it projects a bone the swapped-in item models don't have), so the renderer drops it in these levels.
 bool pot_level_active(void) {
+    if (!game_is_zelda()) return false;
     if (g_npots < 0) load();
     if (!g_npots) return false;
     static uint64_t frame = ~0ull;

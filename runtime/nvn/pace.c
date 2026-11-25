@@ -75,8 +75,7 @@ static bool is_zelda_game(void) {
 #ifdef PACE_TEST
     return true;
 #else
-    const GameVersion *v = game_version();
-    return v && (!strcmp(v->key, "v1_0_0") || !strcmp(v->key, "v1_0_1"));
+    return game_is_zelda();
 #endif
 }
 

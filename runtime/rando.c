@@ -46,7 +46,7 @@ static void apply_data(uint64_t img_off, const uint8_t *bytes, size_t n) {
     memcpy(p, bytes, n);
 }
 
-static bool is_code(uint64_t off) { return off < GA(MAIN_CODE_SIZE); }
+static bool is_code(uint64_t off) { return game_is_zelda() && off < GA(MAIN_CODE_SIZE); }
 
 static void load_pchtxt(const char *path) {
     FILE *f = fopen(path, "r");
@@ -105,6 +105,7 @@ static void load_pchtxt(const char *path) {
 
 static void init(void) {
     settings_load();
+    if (!game_is_zelda()) return;
     const char *seed = getenv("LARECOMP_RANDO_SEED") ? getenv("LARECOMP_RANDO_SEED") : g_settings.rando_seed;
     if (!seed || !seed[0]) return;
     snprintf(g_seed_dir, sizeof g_seed_dir, "rando/%s", seed);

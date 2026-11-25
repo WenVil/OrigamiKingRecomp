@@ -91,7 +91,7 @@ static uint64_t pane(uint64_t p, const char *name) {  // the pane at p if it has
 }
 
 extern "C" bool chaos_overlay_wanted(void) {
-    if (g_settings.chaos_letters == CHAOS_LETTERS_OFF) return false;
+    if (!game_is_zelda() || g_settings.chaos_letters == CHAOS_LETTERS_OFF) return false;
     if (!rando_seed_dir() || !chaos_dgnmap_shown()) return false;
     int ids[4];
     return doorjump_chaos_pairs(current_level(), ids, 4) > 0;

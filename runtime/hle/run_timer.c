@@ -99,10 +99,10 @@ static void finish_run(const char *why) {
 }
 
 // runtime/hle/movie.c: the title screen's movie opened (the title / file select is up)
-void run_timer_title(void) { g_title = 1; }
+void run_timer_title(void) { if (game_is_zelda()) g_title = 1; }
 
 // runtime/hle/movie.c: the ending movie
-void run_timer_ending_movie(void) { g_movie_end = 1; }
+void run_timer_ending_movie(void) { if (game_is_zelda()) g_movie_end = 1; }
 
 // race_overlay.mm: the run (state RUN_*, time in microseconds, counting right now)
 int run_timer_state(uint64_t *us, bool *counting) {
@@ -113,6 +113,7 @@ int run_timer_state(uint64_t *us, bool *counting) {
 
 // Game thread, once per frame (runtime/hle/input.c)
 void run_timer_tick(void) {
+    if (!game_is_zelda()) return;
     uint64_t now = plat_now_ns(), dt = g_last_ns && now > g_last_ns ? now - g_last_ns : 0;
     g_last_ns = now;
     if (g_settings.livesplit) livesplit_poke();  // (connects in the background, also before the run)

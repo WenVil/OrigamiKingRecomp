@@ -28,6 +28,7 @@ static char g_filter[64];
 static char g_last[160];
 
 static const char *current_level(void) {
+    if (!game_is_zelda() || !GA(PLAYER_STATUS_PTR)) return "";
     uint64_t ps = *(uint64_t *)(uintptr_t)GA(PLAYER_STATUS_PTR);
     if (ps < 0x7000000000ull || ps >= 0x7400000000ull) return "";
     const char *s = (const char *)(uintptr_t)ps;

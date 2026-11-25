@@ -163,6 +163,7 @@ static void bomb_bag_tint(float tint[8]) {
 }
 
 void escape_bottle_tint(int kind, const float *ui, uint32_t ui_size, float tint[8]) {
+    if (!game_is_zelda()) return;
     extern bool hint_sheet_tint(int kind, const float *ui, uint32_t ui_size, float tint[8]);
     if (hint_sheet_tint(kind, ui, ui_size, tint) || kind == 5) return;  // (the Hint Sheet: runtime/hle/hint_sheet.c)
     if (kind == 4) { bomb_bag_tint(tint); return; }  // (the Magic Powder sack's map)

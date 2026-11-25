@@ -22,7 +22,10 @@ int rt_no_buff_seed_forced(void);   // hle/qol.c
 
 #define HERO_FLAG (GA(LIVE_SAVE) + 0x55E0)  // PlayerStatus (save+0x54C0) + 0x120
 
-extern "C" int rt_hero_mode(void) { return *(volatile uint8_t *)(uintptr_t)HERO_FLAG == 1; }
+extern "C" int rt_hero_mode(void) {
+    if (!game_is_zelda() || !GA(LIVE_SAVE)) return 0;
+    return *(volatile uint8_t *)(uintptr_t)HERO_FLAG == 1;
+}
 
 // damage in quarter hearts before the Hero Mode shift; returns the damage to subtract
 extern "C" int32_t rt_damage(int32_t dmg, int32_t shift) {

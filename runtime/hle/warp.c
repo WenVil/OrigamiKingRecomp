@@ -89,7 +89,7 @@ void warp_request(const char *level, const char *locator) {
 int g_start_screen;  // runtime/ui/launcher.mm: the start screen is up - before the first boot nothing is loaded here
 
 int game_in_play(void) {
-    if (g_start_screen) return 0;
+    if (!game_is_zelda() || g_start_screen || !GA(GAME_MGR)) return 0;
     uint64_t gm = LD64(GA(GAME_MGR));
     return gm && LD64(gm + 0x4b8) != 0;
 }
@@ -101,6 +101,7 @@ int warp_available(void) { return game_in_play(); }
 // Flippers throws in the game (crash; found by the overworld soak test 2026-10-09). The warp menu and the shader
 // tour leave them out until Link has the Flippers (live save +0x556C key items, bit 0).
 bool warp_blocked(const char *locator) {
+    if (!game_is_zelda() || !GA(LIVE_SAVE)) return false;
     if (!strcmp(locator, "Warp_DanpeiHouse") || !strcmp(locator, "Warp_ShellHouseEast")) return true;  // (Manbo, no
                                                                                                     // plain start)
     static const char *const kSwim[] = {"Field_03O", "Field_15K", "Field_03K", "EagleTowerExit_01A_b",  // WaterTopOutForward
@@ -207,10 +208,11 @@ void warp_frame(uint64_t frame) {
     g_frame_now = frame;
     crash_test(frame);
     shots_test(frame);
+    mem_dump_test(frame);
+    if (!game_is_zelda()) return;
     { extern void shader_tour_tick(uint64_t); shader_tour_tick(frame); }
     warp_test(frame);
     warp_on_load(frame);
-    mem_dump_test(frame);
     if (ENV("LARECOMP_LOG_WARPAVAIL") && frame % 300 == 0) {
         uint64_t gm = LD64(GA(GAME_MGR)), ps = LD64(GA(PLAYER_STATUS_PTR));
         LOG("[warp] frame %llu gm %llx +4b8 %llx +4a8 %llx level '%s'\n", (unsigned long long)frame, (unsigned long long)gm,
@@ -262,6 +264,7 @@ static int player_component_missing(void) {
 // Game main thread, once per frame (from the controller read): if a warp is queued, build a request with
 // the fields main+0x81b950 fills and hand it to the game's own request processor.
 void warp_game_tick(Cpu *c) {
+    if (!game_is_zelda()) return;
     uint64_t now = g_frame_now;
     watch_level_change(now);
     if (!g_pending) return;

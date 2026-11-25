@@ -21,6 +21,7 @@ float widescreen_factor(void) { return g_wide; }
 // get a viewport widened by the widescreen factor (centred), so they cover the window as they cover 16:9.
 // Identified by fragment shader hash (both backends hash the shader code the same way).
 float widescreen_effect_stretch(uint64_t fs_hash) {
+    if (!game_is_zelda()) return 1.0f;
     static const uint64_t k[] = {
         0xffad3b2d795231a7ull,  // Mysterious Woods fog ring (Field 06C...; found 2026-10-09 by skipping shaders)
         0xd66b33b13b2eac29ull,  // Mysterious Woods haze layer
@@ -43,7 +44,7 @@ float widescreen_effect_stretch(uint64_t fs_hash) {
 // projection (floats 0-15), the pane's model-view rows (16-27) and its rect (132-135: width, height, left, top; y up):
 // true when they describe a pane that doesn't cover the screen (such a draw stays in the 16:9 box).
 bool widescreen_ui_pane_partial(const float *u, uint64_t size) {
-    if (!u || size != 560) return false;
+    if (!game_is_zelda() || !u || size != 560) return false;
     if (u[15] != 1 || u[12] != 0 || u[13] != 0 || !(u[0] > 0) || u[5] == 0) return false;  // (orthographic projection)
     float w = u[132], h = u[133], l = u[134], t = u[135];
     if (!(w > 0) || !(h > 0) || !(w < 1e5f) || !(h < 1e5f)) return false;
@@ -60,7 +61,7 @@ bool widescreen_ui_pane_partial(const float *u, uint64_t size) {
 // Off in rooms that should keep 16:9 framing (interiors, dungeons) -- see widescreen_update.
 static bool g_allowed = true;
 static bool g_indoor;
-bool widescreen_allowed(void) { return g_allowed && g_settings.aspect == ASPECT_UNLOCKED && !ENV("LARECOMP_NO_WIDESCREEN"); }
+bool widescreen_allowed(void) { return game_is_zelda() && g_allowed && g_settings.aspect == ASPECT_UNLOCKED && !ENV("LARECOMP_NO_WIDESCREEN"); }
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 
 // Interiors and dungeons use cameras that never load the patched overworld aspect (site 0). Count
@@ -71,6 +72,7 @@ static int g_indoor_streak, g_outdoor_streak;
 RT_ON_RESET(widescreen_reset) { g_indoor = false; g_indoor_streak = g_outdoor_streak = 0; }
 
 void widescreen_frame_end(uint64_t frame) {
+    if (!game_is_zelda()) return;
     bool saw = g_site0_frame == frame;
     if (saw) { g_outdoor_streak++; g_indoor_streak = 0; }
     else { g_indoor_streak++; g_outdoor_streak = 0; }
@@ -132,6 +134,7 @@ void romfs_file_read_hook(const char *path) { (void)path; }
 static uint64_t g_backdrop_hash = 0;  // set below once known
 static uint64_t g_backdrop_frame = ~0ull;
 void widescreen_backdrop_seen(uint64_t hash) {
+    if (!game_is_zelda()) return;
     static const uint64_t known[] = {BACKDROP_HASHES};
     for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++)
         if (known[i] && hash == known[i]) { extern uint64_t renderer_exec_frame(void); g_backdrop_frame = renderer_exec_frame(); }
@@ -142,7 +145,7 @@ void widescreen_backdrop_seen(uint64_t hash) {
 // no backdrop is drawn and the sides would show stale pixels.
 static bool level_is_interior(void) {
     extern int game_in_play(void);
-    if (!game_in_play()) return false;
+    if (!game_is_zelda() || !game_in_play() || !GA(PLAYER_STATUS_PTR)) return false;
     uint64_t ps = LD64(GA(PLAYER_STATUS_PTR));  // PlayerStatus*: current level name at +0
     if (!ps) return false;
     const char *lv = (const char *)(uintptr_t)ps;
@@ -150,6 +153,7 @@ static bool level_is_interior(void) {
 }
 
 bool widescreen_frame_boxed(uint64_t frame) {
+    if (!game_is_zelda()) return false;
     static bool last;
     static uint64_t interior_until;  // keep boxing briefly after leaving: the first (dark) frames still show stale sides
     bool in = level_is_interior();
@@ -174,6 +178,7 @@ static float g_vp[16];  // rows
 bool g_room_wide;  // the last presented frame showed a room wider than 16:9
 static uint64_t g_vp_frame = ~0ull;
 void widescreen_scene_ubo(const float *u, uint64_t size) {
+    if (!game_is_zelda()) return;
     // (the frame being translated, as the present that crops it numbers it: with the render thread on, the game
     // thread's counter is already a frame ahead here, and every room read as "no scene camera" - boxed 16:9)
     extern uint64_t renderer_exec_frame(void);
@@ -220,6 +225,7 @@ static bool current_zone(float lo[3], float hi[3], uint32_t *id) {
 // The current camera zone record (a dungeon room, an interior), 0 when there is none (overworld, title, loading).
 // (Frame pacing: runtime/nvn/pace.c - a room change is a new scene.)
 uint64_t game_camera_zone(void) {
+    if (!game_is_zelda() || !GA(SDK_SYSTEM_OBJECT)) return 0;
     float lo[3], hi[3];
     uint32_t id;
     return current_zone(lo, hi, &id) ? LD64(LD64(GA(SDK_SYSTEM_OBJECT)) + 0x680) : 0;
@@ -294,6 +300,7 @@ void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double
     static float cu0, cu1;
     crop[0] = crop[1] = 0, crop[2] = crop[3] = 1;
     g_room_wide = false;
+    if (!game_is_zelda()) return;
     if (shape == 1.0 && ENV("LARECOMP_LOG_ROOMCAM")) {  // (LARECOMP_LOG_ROOMCAM: the camera and crop every 30 frames,
         float a, b;                                     // at 16:9 too, to check the scroll range against the game's)
         extern int game_in_play(void);
@@ -330,6 +337,7 @@ void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double
 // Current level name for logs ("-" when not in play).
 const char *game_level_name(void) {
     extern int game_in_play(void);
+    if (!game_is_zelda() || !game_in_play() || !GA(PLAYER_STATUS_PTR)) return "-";
     uint64_t ps = LD64(GA(PLAYER_STATUS_PTR));
-    return game_in_play() && ps && *(const char *)(uintptr_t)ps ? (const char *)(uintptr_t)ps : "-";
+    return ps && *(const char *)(uintptr_t)ps ? (const char *)(uintptr_t)ps : "-";
 }

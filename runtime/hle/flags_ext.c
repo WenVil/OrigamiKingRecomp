@@ -56,6 +56,7 @@ RT_ON_RESET(flags_ext_reset) {
 }
 
 static bool enabled(void) {
+    if (!game_is_zelda() || !GA(LIVE_SAVE)) return false;
     if (g_on < 0) {
         const char *e = ENV("LARECOMP_FLAGS_EXT");
         g_on = e ? atoi(e) != 0 : 0;

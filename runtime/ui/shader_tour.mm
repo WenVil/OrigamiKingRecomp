@@ -21,6 +21,7 @@ bool warp_blocked(const char *locator);
 // GA(PLAYER_STATUS_PTR): PlayerStatus*: current level name at +0
 
 extern "C" void shader_tour_tick(uint64_t frame) {
+    if (!game_is_zelda()) return;
     static int per = -1, i, waiting;
     static uint64_t since, started, applied_reset;
     if (per < 0) { const char *e = ENV("LARECOMP_SHADER_TOUR"); per = e ? atoi(e) : 0; if (e && per < 120) per = 240; }

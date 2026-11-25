@@ -56,10 +56,7 @@ void ui_window_set_title(const char *title);
 }
 #include <time.h>
 
-static bool is_v13_ui(void) {
-    const GameVersion *v = game_version();
-    return !(v && (!strcmp(v->key, "v1_0_0") || !strcmp(v->key, "v1_0_1")));
-}
+static bool is_v13_ui(void) { return !game_is_zelda(); }
 
 // ------------------------------------------------------------------ state shared with the main thread
 static std::atomic<bool> g_open{false};
@@ -98,7 +95,7 @@ static void set_open(bool open) {
     input_reset();  // nothing held while the menu had focus leaks into the game
     bind_capture_cancel();
     if (open) {
-        save_editor_on_open();
+        if (game_is_zelda()) save_editor_on_open();
         static bool opened;  // the controller's cursor: the first tab (Controls) the first time this session, later the
         menu_tabs_focus(!opened);  // selected one
         opened = true;
@@ -1282,13 +1279,14 @@ static bool render_needed(bool open, bool kbd, bool inv, bool trk, bool trkd, bo
 extern "C" void menu_prepare_frame(uint32_t target_h, bool loading) {
     if (!loading) {
         bool open = g_open.load();
-        bool inv = !open && inventory_overlay_wanted();
-        bool trk = !open && tracker_overlay_wanted();
-        bool trkd = !open && tracker_dungeon_wanted();
-        bool chaos = !open && chaos_overlay_wanted();
-        bool kbd = g_kbd.load() == 1;
-        bool race = race_overlay_wanted();
-        bool flyin = pickup_flyin_wanted() && !open;
+        bool v13 = is_v13_ui();
+        bool inv = !open && !v13 && inventory_overlay_wanted();
+        bool trk = !open && !v13 && tracker_overlay_wanted();
+        bool trkd = !open && !v13 && tracker_dungeon_wanted();
+        bool chaos = !open && !v13 && chaos_overlay_wanted();
+        bool kbd = !v13 && g_kbd.load() == 1;
+        bool race = !v13 && race_overlay_wanted();
+        bool flyin = !v13 && pickup_flyin_wanted() && !open;
         if (!render_needed(open, kbd, inv, trk, trkd, chaos, race, flyin)) return;
     }
     float th = target_h > 0 ? (float)target_h : 1080.0f;

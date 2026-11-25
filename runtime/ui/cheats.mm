@@ -28,6 +28,7 @@ static int max_hp(void) {  // quarter-hearts, as GetMaxHealth() computes it
 
 // Link's health and its maximum, in quarter-hearts (controller light: runtime/hle/input.c). Only while game_in_play().
 extern "C" int cheats_link_health(int *max) {
+    if (!game_is_zelda() || !GA(LIVE_SAVE)) { *max = 0; return -1; }
     *max = max_hp();
     return F<int16_t>(HP);
 }
@@ -40,7 +41,7 @@ static void fill_ammo(uint32_t count_off, int item_bit, int up_bit, int base_cap
 
 // Once per presented frame (render thread), from save_editor_frame.
 extern "C" void cheats_frame(void) {
-    if (!game_in_play()) return;
+    if (!game_is_zelda() || !game_in_play()) return;
     static int env = -1;  // LARECOMP_CHEATS=hearts,ammo,rupees: force on for tests (not saved)
     if (env < 0) {
         const char *e = getenv("LARECOMP_CHEATS");

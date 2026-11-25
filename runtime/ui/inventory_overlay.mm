@@ -137,6 +137,7 @@ static bool trade_shown(void) {
 
 extern "C" int rt_tunic_upgrades(void);  // runtime/hle/qol.c
 extern "C" bool inventory_overlay_wanted(void) {
+    if (!game_is_zelda()) return false;
     int have, need;
     return (trade_shown() || pets_ghost_state() >= 0 || companion_card() || rt_tunic_upgrades() || triforce_counts(&have, &need)) &&
            rando_seed_dir() && items_page_shown();

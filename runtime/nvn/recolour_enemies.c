@@ -59,6 +59,7 @@ static uint32_t load_seed(void) {
     static char level[64];
     extern uint64_t renderer_present_count(void);
     uint64_t f = renderer_present_count();
+    if (!game_is_zelda() || !GA(PLAYER_STATUS_PTR)) return 0;
     if (f != frame) {  // (once a frame)
         frame = f;
         uint64_t ps = LD64(GA(PLAYER_STATUS_PTR));

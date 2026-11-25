@@ -19,6 +19,7 @@
 #endif
 
 extern "C" {
+#include "../game_addresses.h"
 #include "../rando.h"
 #include "../settings.h"
 int game_in_play(void);
@@ -53,7 +54,7 @@ static bool hash_wanted(void) {
     return g_hash_on;
 }
 
-extern "C" bool race_overlay_wanted(void) { return (g_settings.timer && game_in_play()) || hash_wanted(); }
+extern "C" bool race_overlay_wanted(void) { return game_is_zelda() && ((g_settings.timer && game_in_play()) || hash_wanted()); }
 
 // ---- the icons (made once each from the player's game files; kept for the session)
 struct Icon { ImTextureID id; int w, h; int state; };  // state 0 not loaded, 1 ok, -1 not in the game files

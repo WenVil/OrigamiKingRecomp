@@ -21,6 +21,7 @@
 #endif
 
 extern "C" {
+#include "../game_addresses.h"
 int game_in_play(void);
 bool silent_pickup_next(int *item, int *count, int *held);  // runtime/hle/silent_pickups.c
 int silent_seashell_total(void);
@@ -126,6 +127,7 @@ static void take_next(double t) {
 }
 
 extern "C" bool pickup_flyin_wanted(void) {
+    if (!game_is_zelda()) return false;
     take_next(now_s());
     return g_card.on && game_in_play();
 }

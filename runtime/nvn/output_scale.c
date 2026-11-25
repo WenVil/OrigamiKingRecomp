@@ -432,8 +432,7 @@ void output_scale_log(unsigned long long frame, double dw, double dh, const OutS
 }
 
 void output_scale(double dw, double dh, bool reshape_allowed, double now, double game_ms, double win_ms, OutScale *o) {
-    const GameVersion *gv = game_version();
-    bool is_zelda = gv && (!strcmp(gv->key, "v1_0_0") || !strcmp(gv->key, "v1_0_1"));
+    bool is_zelda = game_is_zelda();
     double fit = fmin(dw / 1920.0, dh / 1080.0);
     static double forced = -1, wide_test = -1;
     if (forced < 0) forced = getenv("LARECOMP_SCALE") ? atof(getenv("LARECOMP_SCALE")) : 0;
