@@ -99,12 +99,13 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
     const char *force = getenv("LARECOMP_REEXEC_FORCE");
     bool forced = force && *force && strcmp(force, "0") && !getenv("LARECOMP_REEXEC");
     if (forced) setenv("LARECOMP_REEXEC_WHY", REEXEC_FORCED, 1);
-    else if (plat_reserve_guest(GUEST_LO, GUEST_HI)) return;
+    else if (plat_reserve_guest(GUEST_LO, GUEST_HI) && plat_reserve_vamm(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE)) return;
     else setenv("LARECOMP_REEXEC_WHY", "", 0);  // (the platform may have said what holds the range; else nothing more)
     const char *tries = getenv("LARECOMP_REEXEC");
     int n = tries ? atoi(tries) : 0;
     if (n >= 20) {
-        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_LO, GUEST_HI);
+        fprintf(stderr, "FATAL: guest address range %llx-%llx / %llx-%llx is not free\n",
+                GUEST_LO, GUEST_HI, ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE);
         exit(1);
     }
     char buf[16];
@@ -181,6 +182,7 @@ static void teardown(void) {
         if (*p) { (*p)(); n++; }
     kernel_reset();
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
+    if (!plat_reset_vamm(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE)) FATAL("cannot reset VAMM memory\n");
     backend_guest_memory_reset();
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
@@ -190,6 +192,30 @@ static void teardown(void) {
 static char s_boot_npdm[1200];
 static bool s_interactive_loading = false;
 bool rt_interactive_loading(void) { return s_interactive_loading; }
+
+static void load_npdm_metadata(const char *npdm_path) {
+    uint64_t program_id = 0;
+    uint32_t sys_res_size = 0;
+    FILE *f = plat_fopen(npdm_path, "rb");
+    if (f) {
+        uint8_t meta[0x80];
+        if (fread(meta, 1, sizeof meta, f) == sizeof meta && !memcmp(meta, "META", 4)) {
+            memcpy(&sys_res_size, meta + 0x14, 4);
+            uint32_t aci0_off = 0, aci0_sz = 0;
+            memcpy(&aci0_off, meta + 0x70, 4);
+            memcpy(&aci0_sz, meta + 0x74, 4);
+            if (aci0_off >= sizeof meta && aci0_sz >= 0x18 && fseek(f, (long)aci0_off, SEEK_SET) == 0) {
+                uint8_t aci0[0x18];
+                if (fread(aci0, 1, sizeof aci0, f) == sizeof aci0 && !memcmp(aci0, "ACI0", 4))
+                    memcpy(&program_id, aci0 + 0x10, 8);
+            }
+        }
+        fclose(f);
+    }
+    LOG("[boot] npdm: ProgramId=%016llx SystemResourceSize=0x%x\n",
+        (unsigned long long)program_id, (unsigned)sys_res_size);
+    kernel_set_npdm_info(program_id, sys_res_size);
+}
 
 void boot_prepare(const char *root, int *stage) {
     char exefs[1024], romfs[1024];
@@ -221,6 +247,7 @@ void boot_prepare(const char *root, int *stage) {
     if (stage) __atomic_store_n(stage, 3, __ATOMIC_RELEASE);
     settings_load();
     kernel_init();
+    load_npdm_metadata(s_boot_npdm);
     dispatch_init();
 }
 
@@ -332,6 +359,10 @@ static int run_build_only(const char *root) {
     char why_ver[512] = "";
     if (!game_version_select(root, why_ver, sizeof why_ver)) {
         fprintf(stderr, "[build-only] %s\n", why_ver[0] ? why_ver : "unsupported game version");
+        return 1;
+    }
+    if (!game_romfs_signature_ok(game_version(), rom_dir, why_ver, sizeof why_ver)) {
+        fprintf(stderr, "[build-only] %s in: %s\n", why_ver[0] ? why_ver : "invalid romfs", rom_dir);
         return 1;
     }
     cli_progress(0.0, "Validating game files...");

@@ -18,9 +18,14 @@
 #define R_INVALID_HANDLE 0xE401
 #define R_INVALID_STATE 0xFA01
 #define R_INVALID_ADDRESS 0xCC01
+#define R_INVALID_SIZE 0xCA01
+#define R_INVALID_MEM_RANGE 0xCE01
 #define R_NOT_FOUND 0xF201
 #define R_INVALID_ENUM 0xF001
 #define R_OUT_OF_RESOURCE 0xD001
+#define R_OUT_OF_MEMORY 0x10801
+
+#define APP_PHYS_MEM_MAX 0xCD500000ull
 
 #define PSEUDO_THREAD 0xFFFF8000u
 #define PSEUDO_PROCESS 0xFFFF8001u
@@ -175,9 +180,9 @@ void rt_frame_bad(uint64_t fn, uint64_t at, uint64_t sp0, uint64_t sp) {
             int shown = 0;
             for (int k = 0; k < 512 && shown < 14; k++) {
                 uint64_t a = c->sp + (uint64_t)k * 8, w;
-                if (a < 0x7000000000ull || a + 8 > 0x7320000000ull) break;
+                if ((a < GUEST_LO || a + 8 > GUEST_HI) && (a < ALIAS_BASE || a + 8 > ALIAS_BASE + ALIAS_SIZE)) break;
                 w = *(const uint64_t *)(uintptr_t)a;
-                if (w >= 0x7000000000ull && w < 0x7320000000ull && !(w & 3) && rt_guest_is_code(w)) {
+                if (w >= GUEST_LO && w < GUEST_HI && !(w & 3) && rt_guest_is_code(w)) {
                     LOG(" %llx", (unsigned long long)w);
                     shown++;
                 }
@@ -216,28 +221,132 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 }
 
 // ------------------------------------------------------------------ memory map
+static pthread_mutex_t g_memlock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_program_id;
+static uint64_t g_sysres_size;
+static uint64_t g_phys_mem_used;
+static uint64_t g_phys_mem_peak;
+static uint64_t g_vamm_map_ops;
+static uint64_t g_user_exn_ctx;
+
 typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
-static Region regions[1024];
-static int nregions;
+static Region *regions;
+static int nregions, regions_cap;
 static uint64_t heap_size;
 static uint64_t tls_next = TLS_BASE;
 uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
+
+void kernel_set_npdm_info(uint64_t program_id, uint32_t system_resource_size) {
+    pthread_mutex_lock(&g_memlock);
+    g_program_id = program_id;
+    g_sysres_size = system_resource_size;
+    g_phys_mem_used = 0;
+    g_phys_mem_peak = 0;
+    g_vamm_map_ops = 0;
+    g_user_exn_ctx = 0;
+    pthread_mutex_unlock(&g_memlock);
+}
+
+static void regions_ensure(int need) {
+    if (need <= regions_cap) return;
+    int cap = regions_cap ? regions_cap * 2 : 4096;
+    while (cap < need) cap *= 2;
+    Region *p = realloc(regions, (size_t)cap * sizeof *p);
+    if (!p) FATAL("out of memory growing kernel regions (%d)\n", cap);
+    regions = p;
+    regions_cap = cap;
+}
+
+static bool region_overlaps_locked(uint64_t addr, uint64_t size) {
+    uint64_t end = addr + size;
+    for (int i = 0; i < nregions; i++) {
+        uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
+        if (end <= r0) break;
+        if (addr < r1 && end > r0) return true;
+    }
+    return false;
+}
+
+static void region_add_locked(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
+    if (!size) return;
+    int i = 0;
+    while (i < nregions && regions[i].addr < addr) i++;
+    if (i > 0 && regions[i - 1].addr + regions[i - 1].size == addr &&
+        regions[i - 1].type == type && regions[i - 1].perm == perm) {
+        regions[i - 1].size += size;
+        if (i < nregions && regions[i - 1].addr + regions[i - 1].size == regions[i].addr &&
+            regions[i].type == type && regions[i].perm == perm) {
+            regions[i - 1].size += regions[i].size;
+            memmove(&regions[i], &regions[i + 1], (size_t)(nregions - i - 1) * sizeof(Region));
+            nregions--;
+        }
+        return;
+    }
+    if (i < nregions && addr + size == regions[i].addr &&
+        regions[i].type == type && regions[i].perm == perm) {
+        regions[i].addr = addr;
+        regions[i].size += size;
+        return;
+    }
+    regions_ensure(nregions + 1);
+    if (i < nregions) memmove(&regions[i + 1], &regions[i], (size_t)(nregions - i) * sizeof(Region));
+    regions[i] = (Region){addr, size, type, perm};
+    nregions++;
+}
+
+static uint64_t region_remove_range_locked(uint64_t addr, uint64_t size, uint32_t type_filter, bool match_any_type) {
+    if (!size) return 0;
+    uint64_t u_lo = addr, u_hi = addr + size, removed = 0;
+    for (int i = 0; i < nregions;) {
+        uint64_t r_lo = regions[i].addr, r_hi = r_lo + regions[i].size;
+        if (r_lo >= u_hi) break;
+        if (r_hi <= u_lo || (!match_any_type && regions[i].type != type_filter)) {
+            i++;
+            continue;
+        }
+        uint64_t o_lo = r_lo > u_lo ? r_lo : u_lo;
+        uint64_t o_hi = r_hi < u_hi ? r_hi : u_hi;
+        removed += o_hi - o_lo;
+        if (r_lo >= u_lo && r_hi <= u_hi) {
+            memmove(&regions[i], &regions[i + 1], (size_t)(nregions - i - 1) * sizeof(Region));
+            nregions--;
+        } else if (r_lo < u_lo && r_hi > u_hi) {
+            uint32_t ot = regions[i].type, op = regions[i].perm;
+            regions[i].size = u_lo - r_lo;
+            regions_ensure(nregions + 1);
+            memmove(&regions[i + 2], &regions[i + 1], (size_t)(nregions - i - 1) * sizeof(Region));
+            regions[i + 1] = (Region){u_hi, r_hi - u_hi, ot, op};
+            nregions++;
+            break;
+        } else if (r_lo < u_lo) {
+            regions[i].size = u_lo - r_lo;
+            i++;
+        } else {
+            regions[i].addr = u_hi;
+            regions[i].size = r_hi - u_hi;
+            i++;
+        }
+    }
+    return removed;
+}
+
 // Writable guest data regions (heap, mapped/physical memory, module .data): for debug/runtime memory scans.
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     int n = 0;
+    pthread_mutex_lock(&g_memlock);
     for (int i = 0; i < nregions && n < max; i++)
         if ((regions[i].perm & 2) && regions[i].type != 0xB && regions[i].type != 0xC) {
             addr[n] = regions[i].addr; size[n] = regions[i].size; n++;
         }
+    pthread_mutex_unlock(&g_memlock);
     return n;
 }
 
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
-    if (nregions == 1024) FATAL("too many regions\n");
     plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
-    int i = nregions++;
-    while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
-    regions[i] = (Region){addr, size, type, perm};
+    pthread_mutex_lock(&g_memlock);
+    region_add_locked(addr, size, type, perm);
+    pthread_mutex_unlock(&g_memlock);
 }
 
 static void region_remove(uint64_t addr) {
@@ -253,6 +362,7 @@ static void region_remove(uint64_t addr) {
 static void query_memory(uint64_t addr, uint64_t out) {
     uint64_t prev_end = 0;
     uint64_t info[5] = {0};  // addr, size, type|attr<<32, perm|ipc<<32, device|pad<<32
+    pthread_mutex_lock(&g_memlock);
     for (int i = 0; i < nregions; i++) {
         Region *r = &regions[i];
         if (addr >= r->addr && addr < r->addr + r->size) {
@@ -260,20 +370,120 @@ static void query_memory(uint64_t addr, uint64_t out) {
             info[1] = r->size;
             info[2] = r->type;
             info[3] = r->perm;
+            pthread_mutex_unlock(&g_memlock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         if (addr < r->addr) {
             info[0] = prev_end;
             info[1] = r->addr - prev_end;
+            pthread_mutex_unlock(&g_memlock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         prev_end = r->addr + r->size;
     }
+    pthread_mutex_unlock(&g_memlock);
     info[0] = prev_end;
-    info[1] = (1ull << 39) - prev_end;
+    info[1] = prev_end < (1ull << 39) ? (1ull << 39) - prev_end : 0;
     memcpy((void *)out, info, 0x28);
+}
+
+static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
+    if ((addr & 0xFFFull) != 0) return R_INVALID_ADDRESS;
+    if (!size || (size & 0xFFFull) != 0) return R_INVALID_SIZE;
+    uint64_t lo = is_alias ? ALIAS_BASE : GUEST_LO;
+    uint64_t hi = is_alias ? (ALIAS_BASE + ALIAS_SIZE) : GUEST_HI;
+    if (addr < lo || addr >= hi || size > hi - addr) return R_INVALID_MEM_RANGE;
+    uint32_t rtype = is_alias ? 0x7u : 0x5u;
+    uint64_t end = addr + size;
+    pthread_mutex_lock(&g_memlock);
+    // Horizon maps physical pages into unmapped gaps of [addr, end) while preserving already-mapped pages of the same type.
+    uint64_t new_bytes = 0, cur = addr;
+    for (int i = 0; i < nregions && cur < end; i++) {
+        uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
+        if (r1 <= cur) continue;
+        if (r0 >= end) break;
+        if (regions[i].type != rtype) {
+            pthread_mutex_unlock(&g_memlock);
+            return R_INVALID_MEM_RANGE;
+        }
+        if (cur < r0) new_bytes += r0 - cur;
+        cur = r1 < end ? r1 : end;
+    }
+    if (cur < end) new_bytes += end - cur;
+    if (!new_bytes) {
+        pthread_mutex_unlock(&g_memlock);
+        return R_OK;
+    }
+    if (heap_size + g_phys_mem_used + 0x4000000ull + new_bytes > APP_PHYS_MEM_MAX) {
+        pthread_mutex_unlock(&g_memlock);
+        LOG("[vamm] out of physical memory: map %llx+%llx new=%llx (used=%llu MiB)\n",
+            (unsigned long long)addr, (unsigned long long)size, (unsigned long long)new_bytes,
+            (unsigned long long)(g_phys_mem_used >> 20));
+        return R_OUT_OF_MEMORY;
+    }
+    cur = addr;
+    while (cur < end) {
+        uint64_t gap_end = end;
+        for (int i = 0; i < nregions; i++) {
+            uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
+            if (r1 <= cur) continue;
+            if (r0 >= end) break;
+            if (cur >= r0) {
+                cur = r1 < end ? r1 : end;
+                gap_end = cur;
+                break;
+            }
+            gap_end = r0;
+            break;
+        }
+        if (cur < gap_end) {
+            uint64_t gsz = gap_end - cur;
+            plat_commit(cur, gsz);
+            memset((void *)(uintptr_t)cur, 0, (size_t)gsz);
+            region_add_locked(cur, gsz, rtype, 3);
+            g_phys_mem_used += gsz;
+            cur = gap_end;
+        }
+    }
+    g_vamm_map_ops++;
+    if (g_phys_mem_used > g_phys_mem_peak) g_phys_mem_peak = g_phys_mem_used;
+    if (g_vamm_map_ops <= 12 || new_bytes >= (1ull << 20) || (g_vamm_map_ops & (g_vamm_map_ops - 1)) == 0) {
+        LOG("[vamm] map%s %llx+%llx new=%llx (ops=%llu phys=%llu.%llu MiB / %llu pages)\n",
+            is_alias ? "" : "_unsafe", (unsigned long long)addr, (unsigned long long)size,
+            (unsigned long long)new_bytes, (unsigned long long)g_vamm_map_ops,
+            (unsigned long long)(g_phys_mem_used >> 20),
+            (unsigned long long)(((g_phys_mem_used & 0xFFFFFull) * 10) >> 20),
+            (unsigned long long)(g_phys_mem_used >> 12));
+    }
+    pthread_mutex_unlock(&g_memlock);
+    return R_OK;
+}
+
+static uint32_t svc_unmap_physical(uint64_t addr, uint64_t size, bool is_alias) {
+    if ((addr & 0xFFFull) != 0) return R_INVALID_ADDRESS;
+    if (!size || (size & 0xFFFull) != 0) return R_INVALID_SIZE;
+    uint64_t lo = is_alias ? ALIAS_BASE : GUEST_LO;
+    uint64_t hi = is_alias ? (ALIAS_BASE + ALIAS_SIZE) : GUEST_HI;
+    if (addr < lo || addr >= hi || size > hi - addr) return R_INVALID_MEM_RANGE;
+    uint32_t rtype = is_alias ? 0x7u : 0x5u;
+    uint64_t end = addr + size;
+    pthread_mutex_lock(&g_memlock);
+    for (int i = 0; i < nregions; i++) {
+        uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
+        if (r0 >= end) break;
+        if (r1 > addr && regions[i].type != rtype) {
+            pthread_mutex_unlock(&g_memlock);
+            return R_INVALID_MEM_RANGE;
+        }
+    }
+    uint64_t removed = region_remove_range_locked(addr, size, rtype, false);
+    if (removed <= g_phys_mem_used) g_phys_mem_used -= removed;
+    else g_phys_mem_used = 0;
+    if (removed) plat_decommit(addr, size);
+    pthread_mutex_unlock(&g_memlock);
+    return R_OK;
 }
 
 // ------------------------------------------------------------------ threads
@@ -771,7 +981,7 @@ static void probe_check(Cpu *c, uint32_t imm) {
             int shown = 0;
             for (int k = 0; k < 256 && shown < 6; k++) {
                 uint64_t a = c->sp + (uint64_t)k * 8, w;
-                if (a < 0x7000000000ull || a + 8 > 0x7320000000ull) break;
+                if ((a < GUEST_LO || a + 8 > GUEST_HI) && (a < ALIAS_BASE || a + 8 > ALIAS_BASE + ALIAS_SIZE)) break;
                 w = *(const uint64_t *)(uintptr_t)a;
                 if (w >= 0x7000000000ull && w < 0x7008000000ull && !(w & 3)) {
                     LOG(" %llx", (unsigned long long)w);
@@ -834,22 +1044,28 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x01: {  // SetHeapSize
         uint64_t size = x[1];
         if (size > HEAP_MAX) { x[0] = R_OUT_OF_RESOURCE; break; }
+        pthread_mutex_lock(&g_memlock);
+        if (heap_size) region_remove_range_locked(HEAP_BASE, heap_size, 5, false);
         heap_size = size;
-        region_remove(HEAP_BASE);
-        if (size) region_add(HEAP_BASE, size, 5, 3);
+        if (size) { plat_commit(HEAP_BASE, size); region_add_locked(HEAP_BASE, size, 5, 3); }
+        pthread_mutex_unlock(&g_memlock);
         x[0] = R_OK;
         x[1] = HEAP_BASE;
         break;
     }
     case 0x02: case 0x03: x[0] = R_OK; break;  // SetMemoryPermission / SetMemoryAttribute
     case 0x04:  // MapMemory(dst, src, size): src is inaccessible while mapped, so copying is equivalent
+        plat_commit(x[0], x[2]);
         memcpy((void *)x[0], (void *)x[1], x[2]);
         region_add(x[0], x[2], 0xB, 3);
         x[0] = R_OK;
         break;
     case 0x05:  // UnmapMemory(dst, src, size): copy back
         memcpy((void *)x[1], (void *)x[0], x[2]);
-        region_remove(x[0]);
+        pthread_mutex_lock(&g_memlock);
+        region_remove_range_locked(x[0], x[2], 0xB, false);
+        pthread_mutex_unlock(&g_memlock);
+        plat_decommit(x[0], x[2]);
         x[0] = R_OK;
         break;
     case 0x06:  // QueryMemory(out_info, _, addr)
@@ -935,6 +1151,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         KObject *o = handle_get((uint32_t)x[0]);
         if (!o || o->type != KOBJ_SHMEM) { x[0] = R_INVALID_HANDLE; break; }
         KSharedMem *s = (KSharedMem *)o;
+        plat_commit(x[1], x[2]);
         memset((void *)x[1], 0, x[2]);
         s->guest_addr = x[1];  // HLE services write straight into the guest's mapping
         region_add(x[1], x[2], 6, 3);
@@ -942,7 +1159,13 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         x[0] = R_OK;
         break;
     }
-    case 0x14: region_remove(x[1]); x[0] = R_OK; break;  // UnmapSharedMemory
+    case 0x14:
+        pthread_mutex_lock(&g_memlock);
+        region_remove_range_locked(x[1], x[2], 6, false);
+        pthread_mutex_unlock(&g_memlock);
+        plat_decommit(x[1], x[2]);
+        x[0] = R_OK;
+        break;  // UnmapSharedMemory
     case 0x15: {  // CreateTransferMemory(_, addr, size, perm)
         KTransferMem *t = calloc(1, sizeof *t);
         t->obj.type = KOBJ_TMEM;
@@ -1016,18 +1239,40 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 3: v = ALIAS_SIZE; break;
         case 4: v = HEAP_BASE; break;
         case 5: v = HEAP_MAX; break;
-        case 6: case 21: v = 0xCD500000ull; break;  // application memory (3.2 GB, as on hardware)
-        case 7: case 22: v = heap_size + 0x4000000; break;
+        case 6: case 21: v = APP_PHYS_MEM_MAX; break;  // application memory (3.2 GB, as on hardware)
+        case 7: case 22:
+            pthread_mutex_lock(&g_memlock);
+            v = heap_size + g_phys_mem_used + 0x4000000;
+            pthread_mutex_unlock(&g_memlock);
+            break;
         case 8: v = 0; break;
         case 9: v = 0; break;
+        case 10: v = 0; break;  // IdleTickCount
         case 11: v = ((uint64_t)arc4random() << 32) | arc4random(); break;
         case 12: v = GUEST_LO; break;
         case 13: v = GUEST_HI - GUEST_LO; break;
         case 14: v = STACK_BASE; break;
         case 15: v = STACK_SIZE; break;
-        case 16: case 17: v = 0; break;
-        case 18: v = 0x01006BB00C6F0000ull; break;
-        case 20: v = 0; break;
+        case 16:
+            pthread_mutex_lock(&g_memlock);
+            v = g_sysres_size;
+            pthread_mutex_unlock(&g_memlock);
+            break;
+        case 17:
+            pthread_mutex_lock(&g_memlock);
+            v = (g_phys_mem_used >> 21) * 0x1000ull;
+            if (v > g_sysres_size) v = g_sysres_size;
+            pthread_mutex_unlock(&g_memlock);
+            break;
+        case 18:
+            pthread_mutex_lock(&g_memlock);
+            v = g_program_id;
+            pthread_mutex_unlock(&g_memlock);
+            break;
+        case 20:
+            if (!g_user_exn_ctx) g_user_exn_ctx = (uint64_t)(uintptr_t)hle_alloc(0x1000);
+            v = g_user_exn_ctx;
+            break;
         default: r = R_INVALID_ENUM; LOG("[kernel] GetInfo unknown id %u/%llu\n", id0, x[3]);
         }
         x[0] = r;
@@ -1035,13 +1280,16 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     }
     case 0x2C:  // MapPhysicalMemory(addr, size)
-        memset((void *)x[0], 0, x[1]);
-        region_add(x[0], x[1], 0x7, 3);
-        x[0] = R_OK;
+        x[0] = svc_map_physical(x[0], x[1], true);
         break;
-    case 0x2D:  // UnmapPhysicalMemory
-        region_remove(x[0]);
-        x[0] = R_OK;
+    case 0x2D:  // UnmapPhysicalMemory(addr, size)
+        x[0] = svc_unmap_physical(x[0], x[1], true);
+        break;
+    case 0x48:  // MapPhysicalMemoryUnsafe(addr, size)
+        x[0] = svc_map_physical(x[0], x[1], false);
+        break;
+    case 0x49:  // UnmapPhysicalMemoryUnsafe(addr, size)
+        x[0] = svc_unmap_physical(x[0], x[1], false);
         break;
     case 0x34: x[0] = svc_wait_for_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int64_t)x[3]); break;
     case 0x35: x[0] = svc_signal_to_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int32_t)x[3]); break;

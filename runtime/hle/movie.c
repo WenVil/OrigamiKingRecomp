@@ -382,6 +382,7 @@ typedef struct {
     int64_t i64;
     uint32_t u32;
     int32_t i32;
+    uint64_t nvn_dev, nvn_sync;
 } MBuffer;
 _Static_assert(sizeof(MBuffer) <= 0x40, "movie::Buffer size");
 #define BUF(x) ((MBuffer *)(uintptr_t)(x))
@@ -419,6 +420,14 @@ HLE_FUNC("_ZNK5movie6Buffer12GetInt64DataEv", buf_get_i64) { c->x[0] = (uint64_t
 HLE_FUNC("_ZN5movie6Buffer13SetUint32DataEj", buf_set_u32) { BUF(c->x[0])->u32 = (uint32_t)c->x[1]; }
 HLE_FUNC("_ZNK5movie6Buffer13GetUint32DataEv", buf_get_u32) { c->x[0] = BUF(c->x[0])->u32; }
 HLE_FUNC("_ZN5movie6Buffer12SetInt32DataEi", buf_set_i32) { BUF(c->x[0])->i32 = (int32_t)c->x[1]; }
+HLE_FUNC("_ZN5movie6Buffer9SetNvnDevEPv", buf_set_nvn_dev) {
+    BUF(c->x[0])->nvn_dev = c->x[1];
+    c->x[0] = 0;
+}
+HLE_FUNC("_ZN5movie6Buffer10SetNvnSyncEPv", buf_set_nvn_sync) {
+    BUF(c->x[0])->nvn_sync = c->x[1];
+    c->x[0] = 0;
+}
 
 HLE_FUNC("_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", movie_set_allocator) { (void)c; }
 HLE_FUNC("_ZN5movie17SetThreadPriorityEi", movie_set_thread_priority) { (void)c; }

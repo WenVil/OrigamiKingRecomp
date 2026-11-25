@@ -367,7 +367,10 @@ static GameCheckResult validate_game_dir(const std::string &raw_dir) {
 
     r.exefs_ok = missing_exe.empty() && bad_exe.empty() && r.build_id_ok;
     r.nacp_version = read_nacp_display_ver(r.resolved_root);
-    r.romfs_ok = romfs_has_entries(r.romfs_dir);
+    char rom_sig_err[256] = "";
+    const GameVersion *matched_gv = have_main_hdr ? game_version_of_main((r.exefs_dir + "/main").c_str()) : nullptr;
+    bool sig_ok = game_romfs_signature_ok(matched_gv, r.romfs_dir.c_str(), rom_sig_err, sizeof rom_sig_err);
+    r.romfs_ok = romfs_has_entries(r.romfs_dir) && sig_ok;
     r.dll_ok = gamelib_present(r.resolved_root.c_str());
 
     if (!missing_exe.empty() || !bad_exe.empty()) {
@@ -396,14 +399,14 @@ static GameCheckResult validate_game_dir(const std::string &raw_dir) {
         r.detail = det;
     } else if (!r.romfs_ok) {
         r.headline = ui_tr(STR_VAL_NOROM_HEAD);
-        r.detail = ui_tr(STR_VAL_NOROM_DET);
+        r.detail = rom_sig_err[0] ? rom_sig_err : ui_tr(STR_VAL_NOROM_DET);
     } else {
         r.ready = r.dll_ok;
         r.headline = ui_tr(STR_VAL_OK_HEAD);
         if (!r.version_label.empty() && k_known_builds[0].build_id != nullptr)
             r.headline += " (" + r.version_label + ")";
         r.detail = std::string(ui_tr(STR_VAL_DETECTED_PFX)) + r.detected_modules +
-                   " · romfs/\nBuild ID: " + r.found_build_id;
+                   " · romfs/\nBuild ID: " + r.found_build_id + "  |  Title ID: 0100A3900C3E2000";
         if (!r.nacp_version.empty()) r.detail += "  (v" + r.nacp_version + ")";
     }
     return r;

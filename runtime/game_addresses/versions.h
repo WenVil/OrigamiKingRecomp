@@ -7,9 +7,6 @@
 // 1.0.1 and 1.1.0 share one main program (and the same romfs), so they share one table and one build of the game
 // code. Only their main.npdm differs: GA_RELEASE tells them apart for the start screen and the log.
 
-// Game versions recognized by main.nso Build ID (40 uppercase hex characters).
-// Placeholder empty table for Paper Mario: The Origami King (OrigamiKingRecomp).
-// Populate with real measured Build IDs after dumping/inspecting the target game:
-//   GA_VERSION(key, "Label", "<40-HEX-BUILD-ID>")
-// Optional NPDM SHA-256 distinction when releases share a Build ID:
-//   GA_RELEASE(key, "Label", "<64-hex-main-npdm-sha256>")
+// Supported Paper Mario: The Origami King versions (Title ID: 0100A3900C3E2000), identified by
+// main.nso Build ID (0x40..0x53, 40 uppercase hex digits):
+GA_VERSION(v_ok_101, "Origami King 1.0.1", "E74395F066FD8CCB51EC17B39B3DA2C8CF520089")

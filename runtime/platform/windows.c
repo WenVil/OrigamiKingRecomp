@@ -54,6 +54,8 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *ep) {
 // The window keeps write tracking (MEM_WRITE_WATCH: the Vulkan renderer's vertex / index cache re-copies only pages the
 // CPU wrote, runtime/nvn/vulkan/exec.c). Without it (refused): no tracking, the renderer reads guest memory in place.
 static bool g_write_watch;
+static uint64_t g_vamm_lo, g_vamm_hi;
+static bool g_vamm_write_watch;
 
 // (the reservation failed: main.c starts the process again) what holds part of the range, for the new process's log
 // (main.c, LARECOMP_REEXEC_WHY: this one can't log yet). Windows places heaps, stacks and DLLs' allocations at random
@@ -80,22 +82,36 @@ static void note_guest_conflict(uint64_t lo, uint64_t hi) {
     _putenv_s("LARECOMP_REEXEC_WHY", why);
 }
 
-bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
+static bool reserve_window(uint64_t lo, uint64_t hi, bool *write_watch_out) {
     void *p = VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
-    if (p == (void *)(uintptr_t)lo) g_write_watch = true;
+    if (p == (void *)(uintptr_t)lo) *write_watch_out = true;
     else p = VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE, PAGE_READWRITE);
     if (p != (void *)(uintptr_t)lo) {
         note_guest_conflict(lo, hi);
         return false;
     }
+    return true;
+}
+
+bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
+    if (!reserve_window(lo, hi, &g_write_watch)) return false;
     g_lo = lo;
     g_hi = hi;
     AddVectoredExceptionHandler(1, vectored_handler);
     return true;
 }
 
+bool plat_reserve_vamm(uint64_t lo, uint64_t hi) {
+    if (!reserve_window(lo, hi, &g_vamm_write_watch)) return false;
+    g_vamm_lo = lo;
+    g_vamm_hi = hi;
+    return true;
+}
+
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
-    if (!g_write_watch || addr < g_lo || addr + size > g_hi || max <= 0) return -1;
+    bool in_guest = g_write_watch && addr >= g_lo && addr + size <= g_hi && addr + size >= addr;
+    bool in_vamm = g_vamm_write_watch && addr >= g_vamm_lo && addr + size <= g_vamm_hi && addr + size >= addr;
+    if ((!in_guest && !in_vamm) || max <= 0) return -1;
     ULONG_PTR n = (ULONG_PTR)max;
     DWORD gran = 4096;
     if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(uintptr_t)addr, (SIZE_T)size, (PVOID *)pages, &n, &gran) != 0) return -1;
@@ -109,6 +125,10 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
     return VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
 }
 
+bool plat_reset_vamm(uint64_t lo, uint64_t hi) {
+    return VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
+}
+
 void plat_commit(uint64_t addr, uint64_t size) {
     if (!size) return;
     uint64_t a = addr & ~0xFFFull, e = (addr + size + 0xFFF) & ~0xFFFull;
@@ -117,9 +137,17 @@ void plat_commit(uint64_t addr, uint64_t size) {
                 (unsigned long long)size, GetLastError());
 }
 
+void plat_decommit(uint64_t addr, uint64_t size) {
+    if (!size) return;
+    uint64_t a = addr & ~0xFFFull, e = (addr + size + 0xFFF) & ~0xFFFull;
+    if (!VirtualFree((void *)(uintptr_t)a, e - a, MEM_DECOMMIT))
+        fprintf(stderr, "[plat] decommit %llx+%llx failed (%lu)\n", (unsigned long long)addr,
+                (unsigned long long)size, GetLastError());
+}
+
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     DWORD p = prot == PLAT_PROT_NONE ? PAGE_NOACCESS : prot == PLAT_PROT_READ ? PAGE_READONLY : PAGE_READWRITE, old;
-    if (addr >= g_lo && addr < g_hi) plat_commit(addr, size);
+    if ((addr >= g_lo && addr < g_hi) || (addr >= g_vamm_lo && addr < g_vamm_hi)) plat_commit(addr, size);
     return VirtualProtect((void *)(uintptr_t)addr, size, p, &old) ? 0 : -1;
 }
 

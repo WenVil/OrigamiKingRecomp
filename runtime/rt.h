@@ -39,8 +39,8 @@ static inline void __attribute__((format(printf, 1, 2))) rt_log(const char *fmt,
 #define TLS_SIZE     0x0000100000ull
 #define HLE_HEAP     0x7092000000ull   // guest-visible memory owned by host code
 #define HLE_HEAP_SIZE 0x000E000000ull
-#define ALIAS_BASE   0x7100000000ull   // alias region (svcMapMemory targets)
-#define ALIAS_SIZE   0x0100000000ull
+#define ALIAS_BASE   0x2000000000ull   // alias / VAMM region (128 GiB in 39-bit guest space)
+#define ALIAS_SIZE   0x2000000000ull
 #define HEAP_BASE    0x7240000000ull
 #define HEAP_MAX     0x00D0000000ull   // 3.25 GB
 

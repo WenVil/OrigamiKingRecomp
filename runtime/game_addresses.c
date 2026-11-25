@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "paths.h"
+#include "platform.h"
 #include "rt.h"
 
 static const GameAddrs ga_default = {0};
@@ -89,6 +90,48 @@ bool game_version_select(const char *game_dir, char *why, size_t why_size) {
     LOG("[game] version %s (main build ID %.16s, table %s)\n",
         versions[0].build_id ? game_release_label(exefs, label, sizeof label) : v->label,
         v->build_id, v->key);
+    return true;
+}
+
+bool game_romfs_signature_ok(const GameVersion *v, const char *romfs_dir, char *why, size_t why_size) {
+    if (why && why_size) why[0] = 0;
+    if (!romfs_dir || !*romfs_dir || !plat_is_dir(romfs_dir)) {
+        if (why && why_size) snprintf(why, why_size, "missing romfs directory");
+        return false;
+    }
+    if (!v || strncmp(v->key, "v_ok_", 5) == 0) {
+        char sound_dir[1100], shaders_dir[1100], bfsar[1200];
+        bool ok_sound = rt_find_subdir_icase(romfs_dir, "sound", sound_dir, sizeof sound_dir);
+        if (ok_sound) {
+            snprintf(bfsar, sizeof bfsar, "%s/BK.bfsar", sound_dir);
+            ok_sound = plat_path_exists(bfsar);
+        }
+        bool ok_shaders = rt_find_subdir_icase(romfs_dir, "shaders", shaders_dir, sizeof shaders_dir) &&
+                          plat_is_dir(shaders_dir);
+        if (ok_shaders) {
+            PlatDir *d = plat_opendir(shaders_dir);
+            ok_shaders = false;
+            if (d) {
+                char nm[512];
+                bool is_d = false;
+                while (plat_readdir(d, nm, sizeof nm, &is_d, NULL)) {
+                    if (!is_d && strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0 && strncmp(nm, "._", 2) != 0) {
+                        ok_shaders = true;
+                        break;
+                    }
+                }
+                plat_closedir(d);
+            }
+        }
+        if (!ok_sound || !ok_shaders) {
+            if (why && why_size) {
+                snprintf(why, why_size, "incomplete Origami King romfs (missing %s)",
+                         !ok_sound && !ok_shaders ? "sound/BK.bfsar and shaders/"
+                         : !ok_sound ? "sound/BK.bfsar" : "shaders/");
+            }
+            return false;
+        }
+    }
     return true;
 }
 
