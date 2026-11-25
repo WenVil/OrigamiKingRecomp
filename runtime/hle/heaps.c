@@ -153,47 +153,49 @@ HLE_FUNC("_ZN2nn3mem17StandardAllocator10InitializeEPvmb", heap_std_init_b) {
             (unsigned long long)addr, (unsigned long long)size, (unsigned long long)lr);
 }
 
+static bool std_bump_64k_enabled(void) {
+#ifdef __APPLE__
+    return true;  // Metal wraps whole-page/64K host buffers (newBufferWithBytesNoCopy)
+#else
+    static int on = -1;
+    if (on < 0) on = ENV("LARECOMP_FORCE_64K_ALIGN") ? atoi(ENV("LARECOMP_FORCE_64K_ALIGN")) : 0;
+    return on > 0;
+#endif
+}
+
+// Promote large StandardAllocator requests to 64 KiB only where the backend requires it (Metal) or requested;
+// Windows Vulkan tracks individual NVN pools inside 64 MiB HEAP_BASE chunks at 4 KiB granularity.
+static bool try_std_alloc_64k(Cpu *c, uint64_t lr, uint64_t self, uint64_t sz, uint64_t orig_align) {
+    if (!std_bump_64k_enabled() || sz < 0x100000ull || orig_align >= 0x10000ull) return false;
+    c->x[0] = self;
+    c->x[1] = sz;
+    c->x[2] = 0x10000ull;
+    CALL("_ZN2nn3mem17StandardAllocator8AllocateEmm");
+    if (c->x[0]) {
+        if (ENV("LARECOMP_LOG_HEAPS"))
+            LOG("[heaps] promoted std_alloc size=%#llx align=%#llx->64KB -> %#llx from lr %llx\n",
+                (unsigned long long)sz, (unsigned long long)orig_align,
+                (unsigned long long)c->x[0], (unsigned long long)lr);
+        return true;
+    }
+    LOG("[heaps] 64KB promoted std_alloc FAILED for size %#llx align %#llx, falling back\n",
+        (unsigned long long)sz, (unsigned long long)orig_align);
+    c->x[0] = self;
+    c->x[1] = sz;
+    return false;
+}
+
 HLE_FUNC("_ZN2nn3mem17StandardAllocator8AllocateEm", heap_std_alloc) {
     uint64_t lr = c->x[30], self = c->x[0], sz = c->x[1];
-    if (sz >= 0x100000ull) {
-        c->x[0] = self;
-        c->x[1] = sz;
-        c->x[2] = 0x10000ull;
-        CALL("_ZN2nn3mem17StandardAllocator8AllocateEmm");
-        if (c->x[0]) {
-            if (ENV("LARECOMP_LOG_HEAPS"))
-                LOG("[heaps] promoted std_alloc size=%#llx to 64KB aligned -> %#llx from lr %llx\n",
-                    (unsigned long long)sz, (unsigned long long)c->x[0], (unsigned long long)lr);
-            return;
-        }
-        LOG("[heaps] 64KB aligned std_alloc FAILED for size %#llx, falling back to default alignment\n",
-            (unsigned long long)sz);
-        c->x[0] = self;
-        c->x[1] = sz;
-    }
+    if (try_std_alloc_64k(c, lr, self, sz, 0)) return;
     CALL("_ZN2nn3mem17StandardAllocator8AllocateEm");
     if (!c->x[0] && sz) fail_once("standard allocation", lr, sz);
 }
 
 HLE_FUNC("_ZN2nn3mem17StandardAllocator8AllocateEmm", heap_std_alloc_a) {
     uint64_t lr = c->x[30], self = c->x[0], sz = c->x[1], align = c->x[2];
-    if (sz >= 0x100000ull && align < 0x10000ull) {
-        c->x[0] = self;
-        c->x[1] = sz;
-        c->x[2] = 0x10000ull;
-        CALL("_ZN2nn3mem17StandardAllocator8AllocateEmm");
-        if (c->x[0]) {
-            if (ENV("LARECOMP_LOG_HEAPS"))
-                LOG("[heaps] bumped std_alloc_a size=%#llx align %#llx->64KB -> %#llx from lr %llx\n",
-                    (unsigned long long)sz, (unsigned long long)align, (unsigned long long)c->x[0], (unsigned long long)lr);
-            return;
-        }
-        LOG("[heaps] 64KB bumped std_alloc_a FAILED for size %#llx align %#llx, falling back\n",
-            (unsigned long long)sz, (unsigned long long)align);
-        c->x[0] = self;
-        c->x[1] = sz;
-        c->x[2] = align;
-    }
+    if (try_std_alloc_64k(c, lr, self, sz, align)) return;
+    c->x[2] = align;
     CALL("_ZN2nn3mem17StandardAllocator8AllocateEmm");
     if (!c->x[0] && sz) fail_once("standard allocation (aligned)", lr, sz);
 }

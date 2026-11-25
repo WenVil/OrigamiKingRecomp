@@ -1049,6 +1049,31 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
 typedef struct AudioOut AudioOut;
 static void audio_track(Renderer *r, AudioOut *a);
 
+// Approximate Horizon audren:u DSP work buffer footprint from AudioRendererParameter, page-aligned (4 KiB);
+// returning a flat 16 MiB stub starves games with tight fixed audio heaps (e.g. Paper Mario's 256 MiB sub-heap).
+static uint64_t audren_work_buffer_size(const uint32_t *p, uint32_t nbytes) {
+    if (!p || nbytes < 11 * sizeof(uint32_t)) return 0x40000ull;
+    uint64_t sample_cnt = p[1] ? p[1] : 240;
+    uint64_t mix_bufs   = p[2];
+    uint64_t nmix       = (uint64_t)p[3] + 1;
+    uint64_t voices     = p[4];
+    uint64_t sinks      = p[5];
+    uint64_t effects    = p[6];
+    uint64_t perf       = p[7];
+    uint64_t splitters  = p[9];
+    uint64_t split_dst  = p[10];
+    uint64_t sz = 0x10000ull
+        + mix_bufs * sample_cnt * 8ull
+        + nmix * (0x1000ull + mix_bufs * 0x100ull)
+        + voices * 0x400ull
+        + effects * 0x1000ull
+        + sinks * 0x800ull
+        + splitters * 0x400ull + split_dst * 0x200ull
+        + perf * 0x400ull;
+    if (sz < 0x10000ull) sz = 0x10000ull;
+    return (sz + 0xfffull) & ~0xfffull;
+}
+
 SERVICE("audren:u", audren_u) {
     (void)s;
     switch (req->cmd) {
@@ -1077,7 +1102,13 @@ SERVICE("audren:u", audren_u) {
         ipc_return_object(resp, service_new("IAudioRenderer", audio_renderer, r));
         break;
     }
-    case 1: OUT(uint64_t, 0) = 0x1000000; resp_size(resp, 8); break;  // GetWorkBufferSize: 16 MB
+    case 1: {  // GetWorkBufferSize(params)
+        uint64_t sz = audren_work_buffer_size((const uint32_t *)req->data, req->data_size);
+        OUT(uint64_t, 0) = sz;
+        resp_size(resp, 8);
+        LOG("[audren] GetWorkBufferSize -> %#llx\n", (unsigned long long)sz);
+        break;
+    }
     case 2: case 4: ipc_return_object(resp, service_new("IAudioDevice", audio_device, NULL)); break;
     default: LOG("[audren] cmd %u (ok)\n", req->cmd);
     }
