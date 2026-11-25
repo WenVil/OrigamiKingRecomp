@@ -1,7 +1,8 @@
 // movie:: (nnMedia) implemented with FFmpeg: an Android MediaExtractor/MediaCodec-style API.
 // The game owns the objects (vtable at +0); we keep host state at +8.
 //
-// Extractor slots: 4 GetTrackCount(int*), 5 GetTrackConfiguration(int, MediaData*), 6 SelectTrack(int),
+// Extractor slots: 2 SetDataSource(const char*), 3 SetDataSource(const void*, int),
+//   4 GetTrackCount(int*), 5 GetTrackConfiguration(int, MediaData*), 6 SelectTrack(int),
 //   9 GetSampleTrackIndex(size_t*), 10 Read(Buffer*), 11 Advance(), 12 GetSampleTime(int64*),
 //   15 SetDataSource(DataSource*, const char* path).
 // Decoder slots: 2 Configure(MediaData*), 3 RegisterClientEvents(EventType*[4]), 4 GetOutputFormat(MediaData*),
@@ -463,13 +464,77 @@ static void ok(Cpu *c) { c->x[0] = 0; }
 
 // ------------------------------------------------------------------ Extractor
 typedef struct {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+} MemSource;
+
+typedef struct {
     AVFormatContext *fmt;
+    AVIOContext *avio;
+    uint8_t *mem_copy;  // owned copy of memory data source (NULL for file path sources)
+    MemSource mem;
     int map[16], ntracks;  // exposed track -> stream
     uint64_t selected;  // bitmask of streams
     AVPacket *pkt;
     bool have_pkt, eof;
     bool skippable;  // the launch opening (forced on the first launch, no save yet): A / B / + ends it
 } Extractor;
+
+static void ex_close(Extractor *e) {
+    if (!e) return;
+    if (e->pkt) av_packet_free(&e->pkt);
+    if (e->fmt) avformat_close_input(&e->fmt);
+    if (e->avio) {
+        av_freep(&e->avio->buffer);
+        avio_context_free(&e->avio);
+    }
+    free(e->mem_copy);
+    e->mem_copy = NULL;
+    e->mem = (MemSource){0};
+    e->selected = 0;
+    e->ntracks = 0;
+    e->have_pkt = e->eof = e->skippable = false;
+}
+
+static bool ex_finish_open(Extractor *e) {
+    if (avformat_find_stream_info(e->fmt, NULL) < 0) return false;
+    e->pkt = av_packet_alloc();
+    if (!e->pkt) return false;
+    for (unsigned i = 0; i < e->fmt->nb_streams && e->ntracks < 16; i++)
+        if (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
+            (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && g_settings.movie_audio && !getenv("LARECOMP_NO_MOVIE_AUDIO")))
+            e->map[e->ntracks++] = (int)i;
+    return true;
+}
+
+static int ex_mem_read(void *opaque, uint8_t *buf, int buf_size) {
+    MemSource *m = (MemSource *)opaque;
+    if (!m || buf_size <= 0 || m->pos >= m->size) return AVERROR_EOF;
+    size_t avail = m->size - m->pos;
+    size_t n = (size_t)buf_size < avail ? (size_t)buf_size : avail;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    return (int)n;
+}
+
+static int64_t ex_mem_seek(void *opaque, int64_t offset, int whence) {
+    MemSource *m = (MemSource *)opaque;
+    if (!m) return AVERROR(EINVAL);
+    if (whence == AVSEEK_SIZE) return (int64_t)m->size;
+    int64_t base;
+    switch (whence & ~AVSEEK_FORCE) {
+    case SEEK_SET: base = 0; break;
+    case SEEK_CUR: base = (int64_t)m->pos; break;
+    case SEEK_END: base = (int64_t)m->size; break;
+    default: return AVERROR(EINVAL);
+    }
+    if (base + offset < 0) return AVERROR(EINVAL);
+    size_t next = (size_t)(base + offset);
+    if (next > m->size) next = m->size;
+    m->pos = next;
+    return (int64_t)m->pos;
+}
 
 static bool g_skip_held;           // ex_fill: A / B held at the last look
 static double g_skip_pressed_at;    // when they were pressed (0 = not yet)
@@ -511,16 +576,10 @@ static void ex_fill(Extractor *e) {
     }
 }
 
-static void ex_set_data_source(Cpu *c) {
-    Extractor *e = self_state(c);
-    const char *path = (const char *)(uintptr_t)c->x[2];
+static uint64_t ex_open_path(Extractor *e, const char *path) {
     // Replacing a source also drops its last packet and track selection, including after a failed open.
-    if (e->pkt) av_packet_free(&e->pkt);
-    if (e->fmt) avformat_close_input(&e->fmt);
-    e->selected = 0;
-    e->ntracks = 0;
-    e->have_pkt = e->eof = e->skippable = false;
-    if (!path || !*path) { c->x[0] = 1; return; }
+    ex_close(e);
+    if (!path || !*path) return 1;
     // "rom:/region_common/movie/title.webm" -> extracted/romfs/region_common/movie/title.webm
     const char *rel = path && strstr(path, ":/") ? strstr(path, ":/") + 2 : path;
     char host[1024];
@@ -528,23 +587,55 @@ static void ex_set_data_source(Cpu *c) {
     LOG("[movie] open %s -> %s\n", path ? path : "(null)", host);
     { extern void pace_hitch(const char *why);  // nvn/pace.c
       pace_hitch("a movie"); }
-    if (avformat_open_input(&e->fmt, host, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
+    if (avformat_open_input(&e->fmt, host, NULL, NULL) < 0 || !ex_finish_open(e)) {
         LOG("[movie] cannot open %s\n", host);
-        if (e->fmt) avformat_close_input(&e->fmt);
-        c->x[0] = 1;
-        return;
+        ex_close(e);
+        return 1;
     }
-    e->pkt = av_packet_alloc();
-    if (!e->pkt) { avformat_close_input(&e->fmt); c->x[0] = 1; return; }
     // the opening at launch can always be skipped, vanilla and randomizer (with no save yet the game forces it)
     e->skippable = rel && strstr(rel, "movie/opening.webm");
     if (e->skippable) g_skip_pressed_at = 0;  // (a press that ended the title's attract replay isn't for this one)
     if (rel && strstr(rel, "movie/ending.webm")) { extern void run_timer_ending_movie(void); run_timer_ending_movie(); }  // (the run's end)
     if (rel && strstr(rel, "movie/title.webm")) { extern void run_timer_title(void); run_timer_title(); }  // (a new attempt next)
-    for (unsigned i = 0; i < e->fmt->nb_streams && e->ntracks < 16; i++)
-        if (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
-            (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && g_settings.movie_audio && !getenv("LARECOMP_NO_MOVIE_AUDIO")))
-            e->map[e->ntracks++] = (int)i;
+    return 0;
+}
+
+static void ex_set_data_source(Cpu *c) {
+    c->x[0] = ex_open_path(self_state(c), (const char *)(uintptr_t)c->x[2]);
+}
+
+static void ex_set_data_source_path(Cpu *c) {
+    c->x[0] = ex_open_path(self_state(c), (const char *)(uintptr_t)c->x[1]);
+}
+
+static void ex_set_data_source_mem(Cpu *c) {
+    Extractor *e = self_state(c);
+    const void *data = (const void *)(uintptr_t)c->x[1];
+    int32_t size = (int32_t)c->x[2];
+    ex_close(e);
+    if (!data || size <= 0) { c->x[0] = 1; return; }
+    LOG("[movie] open memory %p (%d bytes)\n", data, size);
+    { extern void pace_hitch(const char *why);  // nvn/pace.c
+      pace_hitch("a movie"); }
+    e->mem_copy = malloc((size_t)size);
+    if (!e->mem_copy) { c->x[0] = 1; return; }
+    memcpy(e->mem_copy, data, (size_t)size);
+    e->mem = (MemSource){.data = e->mem_copy, .size = (size_t)size, .pos = 0};
+    enum { EX_AVIO_BUF_SZ = 64 * 1024 };
+    uint8_t *avio_buf = av_malloc(EX_AVIO_BUF_SZ);
+    if (!avio_buf) { ex_close(e); c->x[0] = 1; return; }
+    e->avio = avio_alloc_context(avio_buf, EX_AVIO_BUF_SZ, 0, &e->mem, ex_mem_read, NULL, ex_mem_seek);
+    if (!e->avio) { av_free(avio_buf); ex_close(e); c->x[0] = 1; return; }
+    e->fmt = avformat_alloc_context();
+    if (!e->fmt) { ex_close(e); c->x[0] = 1; return; }
+    e->fmt->pb = e->avio;
+    e->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (avformat_open_input(&e->fmt, NULL, NULL, NULL) < 0 || !ex_finish_open(e)) {
+        LOG("[movie] cannot open memory buffer (%d bytes)\n", size);
+        ex_close(e);
+        c->x[0] = 1;
+        return;
+    }
     c->x[0] = 0;
 }
 
@@ -658,8 +749,7 @@ static void movie_track(int kind, void *p, bool add) {
 
 static void ex_dtor(Cpu *c) {
     Extractor *e = self_state(c);
-    if (e && e->pkt) av_packet_free(&e->pkt);
-    if (e && e->fmt) avformat_close_input(&e->fmt);
+    ex_close(e);
     if (e) movie_track(0, e, false);
     c->x[0] = 0;
 }
@@ -683,11 +773,13 @@ EX_LOCKED(ex_advance)
 EX_LOCKED(ex_get_sample_time)
 EX_LOCKED(ex_cached_duration)
 EX_LOCKED(ex_set_data_source)
+EX_LOCKED(ex_set_data_source_path)
+EX_LOCKED(ex_set_data_source_mem)
 
 HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", movie_extractor_ctor) {
     uint64_t vt = g_ex_vt;
     if (!vt) {
-        HostFn f[16] = {ex_dtor_l, ex_dtor_l, movie_log_slot, movie_log_slot, ex_get_track_count_l,
+        HostFn f[16] = {ex_dtor_l, ex_dtor_l, ex_set_data_source_path_l, ex_set_data_source_mem_l, ex_get_track_count_l,
                         ex_get_track_config_l, ex_select_track_l, movie_log_slot, ex_seek_l, ex_get_sample_track_l,
                         ex_read_l, ex_advance_l, ex_get_sample_time_l, movie_log_slot, ex_cached_duration_l,
                         ex_set_data_source_l};
@@ -1061,7 +1153,7 @@ static void dec_get_output_buffer(Cpu *c) {
         if (copy_size > b->capacity && b->capacity > 0)
             copy_size = (uint32_t)b->capacity;
         memcpy((void *)(uintptr_t)b->base, d->out_mem[i], copy_size);
-        b->size = (int32_t)d->out_size[i];
+        b->size = (int32_t)copy_size;
     } else {
         memset(b, 0, sizeof *b);
         b->base = (uint64_t)(uintptr_t)d->out_mem[i];
@@ -1113,8 +1205,7 @@ static void dec_dtor(Cpu *c) {
 RT_ON_RESET(movie_reset) {
     for (int i = 0; i < MAX_MOVIE_OBJS; i++) {
         Extractor *e = g_movie_objs[0][i];
-        if (e && e->pkt) av_packet_free(&e->pkt);
-        if (e && e->fmt) avformat_close_input(&e->fmt);
+        ex_close(e);
         Decoder *d = g_movie_objs[1][i];
         if (d) dec_free(d);
         g_movie_objs[0][i] = g_movie_objs[1][i] = NULL;

@@ -90,6 +90,13 @@ static void open_source(Cpu *c, uint64_t object[2], const char *path) {
     ex_set_data_source(c);
 }
 
+static void open_mem_source(Cpu *c, uint64_t object[2], const void *data, int32_t size) {
+    c->x[0] = (uintptr_t)object;
+    c->x[1] = (uintptr_t)data;
+    c->x[2] = (uint64_t)(uint32_t)size;
+    ex_set_data_source_mem(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     g_romfs_dir = argv[1];
@@ -133,6 +140,25 @@ int main(int argc, char **argv) {
     movie_track(0, &e, true);
     movie_reset();
     assert(!e.fmt && !e.pkt && packets == 0);
+    // Memory source (slot 3): open, read/seek, reject invalid inputs, and release on dtor/reset.
+    for (int i = 0; i < 8; i++) {
+        open_mem_source(&c, object, wave, (int32_t)sizeof wave);
+        assert(!c.x[0] && packets == 1 && e.fmt && e.avio && e.mem_copy && e.ntracks == 1);
+        c.x[0] = (uintptr_t)object; c.x[1] = 0;
+        ex_select_track(&c); ex_fill(&e);
+        assert(e.have_pkt && e.pkt->size == 16 && e.pkt->data[0] == 1);
+    }
+    open_mem_source(&c, object, NULL, 16);
+    assert(c.x[0] && !e.fmt && !e.avio && !e.mem_copy && !e.pkt && packets == 0);
+    open_mem_source(&c, object, wave, 0);
+    assert(c.x[0] && !e.fmt && !e.avio && !e.mem_copy && !e.pkt && packets == 0);
+    open_mem_source(&c, object, wave, 8);  // truncated header
+    assert(c.x[0] && !e.fmt && !e.avio && !e.mem_copy && !e.pkt && packets == 0);
+    open_mem_source(&c, object, wave, (int32_t)sizeof wave);
+    assert(!c.x[0] && packets == 1 && e.avio && e.mem_copy);
+    movie_track(0, &e, true);
+    movie_reset();
+    assert(!e.fmt && !e.avio && !e.mem_copy && !e.pkt && packets == 0);
     assert(remove(path) == 0);
     for (int i = 0; i < 32; i++) { decoder_cleanup(false); decoder_cleanup(true); }
     movie_reset();
