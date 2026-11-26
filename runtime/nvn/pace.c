@@ -8,6 +8,10 @@
 
 #include "../game_addresses.h"
 #include "../rt.h"
+#ifndef PACE_TEST
+#include "../hle.h"
+#include "../settings.h"
+#endif
 #include "pace.h"
 #include "slowframe.h"
 
@@ -78,6 +82,9 @@ static bool is_zelda_game(void) {
     return game_is_zelda();
 #endif
 }
+#ifdef PACE_TEST
+#define rt_speed_mult() 1ull
+#endif
 
 static bool pace_slow;
 static uint64_t stat_pace_over;
@@ -201,11 +208,59 @@ static uint64_t pace_scene(void) {
     return h ? h : 1;
 }
 
+static int g_present_interval = 1;
+static uint64_t g_next_present_ns;
+
+void pace_set_present_interval(int interval) {
+    if (interval < 0) interval = 0;
+    else if (interval > 10) interval = 10;
+    int prev = __atomic_load_n(&g_present_interval, __ATOMIC_RELAXED);
+    if (prev == interval) return;
+    prev = __atomic_exchange_n(&g_present_interval, interval, __ATOMIC_RELEASE);
+    if (prev != interval) __atomic_store_n(&g_next_present_ns, 0, __ATOMIC_RELAXED);
+}
+
+#ifndef PACE_TEST
+RT_ON_RESET(pace_interval_reset) {
+    __atomic_store_n(&g_present_interval, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_next_present_ns, 0, __ATOMIC_RELAXED);
+}
+#endif
+
+static bool immediate_present_mode(void) {
+    const char *e = getenv("LARECOMP_VK_PRESENT");
+    if (e && *e) return strcmp(e, "immediate") == 0;
+#ifndef PACE_TEST
+    return g_settings.vsync_mode == VSYNC_IMMEDIATE;
+#else
+    return false;
+#endif
+}
+
+// Generic frame pacing for non-Zelda titles honoring nvnWindowSetPresentInterval
+// (interval 1 -> ~60 FPS, interval 2 -> ~30 FPS) when Mailbox / high-refresh FIFO would otherwise run unpaced.
+static void pace_interval_cadence(bool pace_on) {
+    int interval = __atomic_load_n(&g_present_interval, __ATOMIC_ACQUIRE);
+    if (!pace_on || interval <= 0 || rt_speed_mult() > 1 || immediate_present_mode()) {
+        __atomic_store_n(&g_next_present_ns, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t period = (1000000000ull * (uint64_t)interval + 30ull) / 60ull;
+    uint64_t now = plat_now_ns();
+    uint64_t target = __atomic_load_n(&g_next_present_ns, __ATOMIC_RELAXED);
+    if (!target || now >= target + period) target = now;
+    if (now < target) {
+        plat_sleep_until_ns(target);
+        g_blocked_ns += plat_now_ns() - now;
+    }
+    __atomic_store_n(&g_next_present_ns, target + period, __ATOMIC_RELAXED);
+}
+
 void pace_frame(void) {
-    if (!is_zelda_game()) return;
-    spike_test();
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_PACE"); on = !e || atoi(e) != 0; }
+    if (!is_zelda_game()) { pace_interval_cadence(on != 0); return; }
+    spike_test();
     static uint64_t last, last_wait;
     static uint8_t over[60];  // (bit 0: over - busy or late; bit 1: over by busy time)
     static float recent[60];  // the last 60 frames' cost (ms at 60 fps)

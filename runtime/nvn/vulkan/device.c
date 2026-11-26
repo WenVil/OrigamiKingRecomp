@@ -1496,6 +1496,7 @@ void backend_clear_window(void) {
 
 int ui_run(void) {
     ui_window_init();
+    SDL_StopTextInput(window);  // Ensure gameplay starts with OS/IME text input disabled unless a menu/OSK requests it.
     atomic_store(&ui_ready, true);
     extern bool rt_interactive_loading(void);
     for (;;) {

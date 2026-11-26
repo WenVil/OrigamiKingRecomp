@@ -1665,6 +1665,7 @@ extern "C" void launcher_run(const char *initial_root, bool *out_prepared) {
     vk_imgui_backend_shutdown();
 #endif
     ImGui_ImplSDL3_Shutdown();
+    SDL_StopTextInput(win);
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
     g_start_screen = 0;
@@ -1747,6 +1748,7 @@ extern "C" void launcher_loading_boot(const char *root) {
     vk_imgui_backend_shutdown();
 #endif
     ImGui_ImplSDL3_Shutdown();
+    SDL_StopTextInput(win);
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
 }

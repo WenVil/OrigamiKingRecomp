@@ -639,6 +639,11 @@ static void ex_set_data_source_mem(Cpu *c) {
     c->x[0] = 0;
 }
 
+static bool movie_skip_enabled(void) {
+    const char *e = getenv("LARECOMP_SKIP_MOVIE");
+    return e && atoi(e) != 0;
+}
+
 static void ex_get_track_count(Cpu *c) {
     Extractor *e = self_state(c);
     *(int32_t *)(uintptr_t)c->x[1] = e->fmt ? e->ntracks : 0;
@@ -666,7 +671,8 @@ static void ex_get_track_config(Cpu *c) {
         md_set_int(m, "sample-rate", p->sample_rate);
         md_set_int(m, "channel-count", p->ch_layout.nb_channels);
     }
-    if (e->fmt->duration > 0) md_set_int(m, "durationUs", e->fmt->duration);
+    if (movie_skip_enabled()) md_set_int(m, "durationUs", 1000);
+    else if (e->fmt->duration > 0) md_set_int(m, "durationUs", e->fmt->duration);
     c->x[0] = 0;
 }
 
@@ -677,8 +683,17 @@ static void ex_select_track(Cpu *c) {
     c->x[0] = 0;
 }
 
+static bool ex_skip_to_eof(Extractor *e) {
+    if (!movie_skip_enabled()) return false;
+    if (e->have_pkt) { av_packet_unref(e->pkt); e->have_pkt = false; }
+    if (!e->eof) LOG("[movie] LARECOMP_SKIP_MOVIE=1: returning immediate EOF\n");
+    e->eof = true;
+    return true;
+}
+
 static void ex_get_sample_track(Cpu *c) {
     Extractor *e = self_state(c);
+    if (ex_skip_to_eof(e)) { c->x[0] = 1; return; }
     ex_fill(e);
     if (!e->have_pkt) { c->x[0] = 1; return; }
     uint64_t t = 0;
@@ -690,6 +705,7 @@ static void ex_get_sample_track(Cpu *c) {
 static void ex_read(Cpu *c) {
     Extractor *e = self_state(c);
     MBuffer *b = BUF(c->x[1]);
+    if (ex_skip_to_eof(e)) { c->x[0] = 1; return; }
     ex_fill(e);
     if (!e->have_pkt) { c->x[0] = 1; return; }
     uint32_t n = (uint32_t)e->pkt->size;
@@ -708,6 +724,7 @@ static void ex_advance(Cpu *c) {
 
 static void ex_get_sample_time(Cpu *c) {
     Extractor *e = self_state(c);
+    if (ex_skip_to_eof(e)) { c->x[0] = 1; return; }
     ex_fill(e);
     if (!e->have_pkt) { c->x[0] = 1; return; }
     AVStream *s = e->fmt->streams[e->pkt->stream_index];
@@ -729,7 +746,7 @@ static void ex_seek(Cpu *c) {
 // slot 14: GetCachedDuration(out1, int64* durationUs) -- local files are fully cached
 static void ex_cached_duration(Cpu *c) {
     Extractor *e = self_state(c);
-    int64_t dur = e->fmt && e->fmt->duration > 0 ? e->fmt->duration : INT64_MAX / 4;
+    int64_t dur = movie_skip_enabled() ? 1000 : (e->fmt && e->fmt->duration > 0 ? e->fmt->duration : INT64_MAX / 4);
     if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 1;
     if (c->x[2]) *(int64_t *)(uintptr_t)c->x[2] = dur;
     c->x[0] = 0;
@@ -959,6 +976,7 @@ static uint64_t n_acq_in, n_send, n_acq_out, n_get_out, n_rel_out, n_frames;
 static void movie_stats(void) {
     static uint64_t last;
     uint64_t now = n_acq_in + n_send + n_acq_out + n_rel_out;
+    if (movie_skip_enabled() && n_frames == 0 && now > 400) return;
     if (now / 200 != last / 200)
         LOG("[movie] acq_in %llu send %llu frames %llu acq_out %llu get_out %llu rel_out %llu\n", n_acq_in, n_send,
             n_frames, n_acq_out, n_get_out, n_rel_out);

@@ -14,3 +14,4 @@ void pace_hitch(const char *why);
 // any thread: a user setting that changes the GPU's load ("resolution", "upscaler", "anti-aliasing"; not Dynamic's own
 // steps): the 30 fps hold and its backoff start over, and 60 gets a fresh try (pace.c)
 void pace_settings_changed(const char *what);
+void pace_set_present_interval(int interval);

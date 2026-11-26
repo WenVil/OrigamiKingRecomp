@@ -289,15 +289,15 @@ bool menu_handle_event(const SDL_Event *e) {
 }
 
 extern "C" uint32_t g_window_resize_request;  // (test scripts: runtime/hle/input.c "resize")
+extern "C" int g_start_screen;
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
-    static bool text_input;
     bool want_text = capturing();
-    if (want_text != text_input) {
-        if (want_text) SDL_StartTextInput(w);
-        else SDL_StopTextInput(w);
-        text_input = want_text;
+    if (want_text) {
+        if (!SDL_TextInputActive(w)) SDL_StartTextInput(w);
+    } else if (!g_start_screen && SDL_TextInputActive(w)) {
+        SDL_StopTextInput(w);
     }
     if (g_want_fullscreen_apply.exchange(false)) {
 #ifdef __APPLE__
