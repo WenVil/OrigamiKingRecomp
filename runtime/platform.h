@@ -137,6 +137,15 @@ void plat_crash_handler_install(void);  // per thread where the OS needs it (alt
 bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc);
 void rt_fault_report(const char *what, uint64_t fault_addr, uint64_t host_pc, uint64_t host_lr) __attribute__((noreturn));
 
+// ---- fibers (runtime/hle/fiber.c)
+typedef void (*PlatFiberFn)(void *arg);
+void *plat_fiber_convert_thread(void);
+void plat_fiber_unconvert_thread(void);
+void *plat_fiber_create(size_t reserve_bytes, PlatFiberFn fn, void *arg);
+void plat_fiber_switch(void *to_fiber);
+void plat_fiber_delete(void *fiber);
+bool plat_fiber_is_thread_root(void);
+
 #ifdef __cplusplus
 }
 #endif

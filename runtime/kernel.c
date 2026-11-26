@@ -562,8 +562,19 @@ static uint64_t next_thread_id = 0x50;
 volatile int g_rt_unwind;
 static KThread *g_threads;  // every thread of this boot (g_klock)
 
+static void (*g_fiber_unwind_hook)(void);
+static void (*g_fiber_cleanup_hook)(void);
+void kernel_fiber_hooks(void (*unwind_fn)(void), void (*cleanup_fn)(void)) {
+    __atomic_store_n(&g_fiber_unwind_hook, unwind_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fiber_cleanup_hook, cleanup_fn, __ATOMIC_RELEASE);
+}
+
 void rt_unwind_point(void) {
-    if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
+    if (__builtin_expect(g_rt_unwind, 0) && t_cur) {
+        void (*uh)(void) = __atomic_load_n(&g_fiber_unwind_hook, __ATOMIC_ACQUIRE);
+        if (uh) uh();
+        longjmp(t_cur->unwind, 1);
+    }
 }
 
 static void *thread_main(void *arg) {
@@ -574,6 +585,8 @@ static void *thread_main(void *arg) {
     crash_handler_install();
     rt_set_fpcr(0);
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
+    void (*ch)(void) = __atomic_load_n(&g_fiber_cleanup_hook, __ATOMIC_ACQUIRE);
+    if (ch) ch();
     pthread_mutex_lock(&g_klock);
     t->finished = true;
     kernel_signal(&t->obj);

@@ -82,3 +82,4 @@ uint64_t kernel_vamm_epoch(void);
 bool kernel_vamm_find(uint64_t addr, uint64_t *out_addr, uint64_t *out_size);
 int kernel_vamm_in_range(uint64_t lo, uint64_t hi, uint64_t *out_addrs, uint64_t *out_sizes, int max);
 void kernel_vamm_unmap_hook(bool (*might_overlap)(uint64_t addr, uint64_t size), void (*before_decommit)(uint64_t addr, uint64_t size));
+void kernel_fiber_hooks(void (*unwind_fn)(void), void (*cleanup_fn)(void));

@@ -122,7 +122,7 @@ typedef struct {
     char game_dir[1024];     // UTF-8 path to the user's game folder
     bool skip_launcher;      // skip the launcher when ready on startup
     bool vk_wait_pipes;      // wait for compiling pipelines during recording (default true; env overrides)
-    bool vk_copy_vertices;   // copy vertex/index ranges for safe overlap (default true; env overrides)
+    bool vk_copy_vertices;   // copy vertex/index ranges for safe overlap (default false; env overrides)
     bool vk_gpu_overlap;     // overlap frame fences with write-watch snapshots (default true; env overrides)
     int hotkey_menu;         // SDL_Scancode to toggle in-game settings (default F1)
     int hotkey_hud;          // SDL_Scancode to toggle/cycle HUD overlay (default F2)

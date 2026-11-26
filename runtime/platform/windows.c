@@ -1106,3 +1106,69 @@ void plat_closedir(PlatDir *d) {
     if (d->h != INVALID_HANDLE_VALUE) FindClose(d->h);
     free(d);
 }
+
+// ---- fibers (Win32 Fiber API)
+typedef struct WinFiber {
+    LPVOID fib;
+    PlatFiberFn fn;
+    void *arg;
+} WinFiber;
+
+static __thread WinFiber g_root_fiber;
+static __thread bool g_root_fiber_converted;
+
+static VOID CALLBACK win_fiber_entry(PVOID p) {
+    WinFiber *wf = (WinFiber *)p;
+    wf->fn(wf->arg);
+    ExitThread(0);
+}
+
+void *plat_fiber_convert_thread(void) {
+    if (g_root_fiber.fib) return &g_root_fiber;
+    if (IsThreadAFiber()) {
+        g_root_fiber.fib = GetCurrentFiber();
+        g_root_fiber_converted = false;
+    } else {
+        g_root_fiber.fib = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+        g_root_fiber_converted = g_root_fiber.fib != NULL;
+    }
+    return g_root_fiber.fib ? &g_root_fiber : NULL;
+}
+
+void plat_fiber_unconvert_thread(void) {
+    if (!g_root_fiber.fib) return;
+    if (g_root_fiber_converted && IsThreadAFiber() && GetCurrentFiber() == g_root_fiber.fib)
+        ConvertFiberToThread();
+    g_root_fiber.fib = NULL;
+    g_root_fiber_converted = false;
+}
+
+void *plat_fiber_create(size_t reserve_bytes, PlatFiberFn fn, void *arg) {
+    WinFiber *wf = calloc(1, sizeof *wf);
+    if (!wf) return NULL;
+    wf->fn = fn;
+    wf->arg = arg;
+    SIZE_T res = reserve_bytes ? (SIZE_T)reserve_bytes : (SIZE_T)(16u << 20);
+    wf->fib = CreateFiberEx(0x10000, res, FIBER_FLAG_FLOAT_SWITCH, win_fiber_entry, wf);
+    if (!wf->fib) {
+        free(wf);
+        return NULL;
+    }
+    return wf;
+}
+
+void plat_fiber_switch(void *to_fiber) {
+    WinFiber *wf = (WinFiber *)to_fiber;
+    if (wf && wf->fib) SwitchToFiber(wf->fib);
+}
+
+void plat_fiber_delete(void *fiber) {
+    if (!fiber || fiber == &g_root_fiber) return;
+    WinFiber *wf = (WinFiber *)fiber;
+    if (wf->fib && (!IsThreadAFiber() || wf->fib != GetCurrentFiber())) DeleteFiber(wf->fib);
+    free(wf);
+}
+
+bool plat_fiber_is_thread_root(void) {
+    return !g_root_fiber.fib || !IsThreadAFiber() || GetCurrentFiber() == g_root_fiber.fib;
+}

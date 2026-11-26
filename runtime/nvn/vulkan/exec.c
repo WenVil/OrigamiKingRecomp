@@ -645,12 +645,40 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 // small window (256 MB on a GTX 1060): once it's full, later chunks go to system memory (issue #45: it stopped the
 // game with "out of device memory").
 #define CHUNK_SIZE (64ull << 20)
+#define RING_KEEP_CHUNKS 4
+#define RING_IDLE_SUBS 16
 typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; } Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
+static uint64_t ring_bytes;
+static bool ring_sysmem, ring_logged_bar, ring_logged_sysmem;  // (device-local BAR spilled / full)
+
+static void destroy_chunk(int i) {
+    ring_bytes -= chunks[i].size;
+    vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+    int last = --nchunks;
+    if (i != last) {
+        chunks[i] = chunks[last];
+        if (active == last) active = i;
+    }
+}
+
+static void ring_reclaim(bool aggressive) {
+    uint64_t done = vk_completed_seq();
+    int keep = aggressive ? 2 : RING_KEEP_CHUNKS;
+    for (int i = nchunks - 1; i >= 0; i--) {
+        if (i == active || chunks[i].seq > done) continue;
+        bool oversize = chunks[i].size > CHUNK_SIZE;
+        bool old_excess = nchunks > keep && (aggressive || done - chunks[i].seq >= RING_IDLE_SUBS);
+        if (oversize || old_excess) destroy_chunk(i);
+    }
+}
 
 static int new_chunk(uint64_t size) {
-    chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
+    if (ring_bytes > RING_KEEP_CHUNKS * CHUNK_SIZE) ring_reclaim(true);
+    Chunk *nc = realloc(chunks, (size_t)(nchunks + 1) * sizeof *chunks);
+    if (!nc) return -1;
+    chunks = nc;
     Chunk *c = &chunks[nchunks];
     memset(c, 0, sizeof *c);
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
@@ -659,14 +687,13 @@ static int new_chunk(uint64_t size) {
                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
-    static bool sysmem;  // (the device-local window ran out: system memory from then on)
     // Without resizable BAR the device-local host-visible window is ~256 MB, shared with other programs and the driver:
     // two 64 MB chunks took 128 of its 132 MB in use while its budget fell to 81 MB (RTX 3080 Ti), and a GTX 1060 ran
     // out (issue #45). A chunk goes there only while the window's use stays under half its budget; past that, system
     // memory (~1 ms more GPU time a frame on a 3080 Ti at 1x). The first chunks, which most frames use, stay fast.
     // LARECOMP_VK_RING_BAR=1: no budget check.
     bool spill = false;
-    if (!sysmem && !getenv("LARECOMP_VK_RING_BAR")) {
+    if (!ring_sysmem && !getenv("LARECOMP_VK_RING_BAR")) {
         uint32_t type;
         if (vmaFindMemoryTypeIndexForBufferInfo(g_vk.vma, &bi, &ai, &type) == VK_SUCCESS) {
             const VkPhysicalDeviceMemoryProperties *mp;
@@ -676,15 +703,14 @@ static int new_chunk(uint64_t size) {
             vmaGetHeapBudgets(g_vk.vma, bud);
             spill = (mp->memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                     bud[heap].usage + size > bud[heap].budget / 2;
-            static bool logged;
-            if (spill && !logged) {
-                logged = true;
+            if (spill && !ring_logged_bar) {
+                ring_logged_bar = true;
                 LOG("[vk] transient ring: device-local window %llu of %llu MB budget in use: new chunks in system memory\n",
                     (unsigned long long)(bud[heap].usage >> 20), (unsigned long long)(bud[heap].budget >> 20));
             }
         }
     }
-    if (sysmem || spill || getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // (test: a GPU without resizable BAR)
+    if (ring_sysmem || spill || getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // (test: a GPU without resizable BAR)
     VmaAllocationInfo info;
     VkResult r = vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info);
     bool moved = false;
@@ -692,7 +718,7 @@ static int new_chunk(uint64_t size) {
     if ((r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) && ai.usage != VMA_MEMORY_USAGE_AUTO_PREFER_HOST) {
         LOG("[vk] transient ring: device-local memory full after %d chunks, system memory from now on\n", nchunks);
         vk_log_memory("ring chunk failed");
-        sysmem = moved = true;
+        ring_sysmem = moved = true;
         ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         r = vmaCreateBuffer(g_vk.vma, &bi, &ai, &c->buf, &c->mem, &info);
     }
@@ -703,9 +729,9 @@ static int new_chunk(uint64_t size) {
     }
     c->ptr = info.pMappedData;
     c->size = size;
-    static bool spilled;  // (the first chunk in system memory: logged too)
-    if (!nchunks || moved || (spill && !spilled)) {  // where the ring lives: device-local (resizable BAR) or system memory read across PCIe
-        if (spill) spilled = true;
+    ring_bytes += size;
+    if (!nchunks || moved || (spill && !ring_logged_sysmem)) {  // where the ring lives: device-local (resizable BAR) or system memory read across PCIe
+        if (spill) ring_logged_sysmem = true;
         VkMemoryPropertyFlags f;
         vmaGetMemoryTypeProperties(g_vk.vma, info.memoryType, &f);
         LOG("[vk] transient ring: memory type %u (%s%s%s)\n", info.memoryType, f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "device-local " : "system memory ",
@@ -714,7 +740,21 @@ static int new_chunk(uint64_t size) {
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_retire(void) {
+    if (ring_bytes <= RING_KEEP_CHUNKS * CHUNK_SIZE) return;
+    bool high = false;
+    const VkPhysicalDeviceMemoryProperties *mp;
+    vmaGetMemoryProperties(g_vk.vma, &mp);
+    VmaBudget bud[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(g_vk.vma, bud);
+    for (uint32_t h = 0; h < mp->memoryHeapCount; h++) {
+        if (bud[h].budget && bud[h].usage > (bud[h].budget * 85) / 100) {
+            high = true;
+            break;
+        }
+    }
+    ring_reclaim(high);
+}
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
@@ -4261,8 +4301,26 @@ static bool vamm_might_overlap(uint64_t addr, uint64_t size) {
     return hit;
 }
 
+#define VC_UNMAP_Q 256
+static pthread_mutex_t vc_unmap_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t lo, hi; } vc_unmap_q[VC_UNMAP_Q];
+static int vc_nunmap;
+static _Atomic uint64_t vc_unmap_epoch;
+
 static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
     if (!size) return;
+    pthread_mutex_lock(&vc_unmap_lock);
+    if (vc_nunmap < VC_UNMAP_Q) {
+        vc_unmap_q[vc_nunmap].lo = addr;
+        vc_unmap_q[vc_nunmap].hi = addr + size;
+        vc_nunmap++;
+    } else {
+        vc_unmap_q[0].lo = ALIAS_BASE;
+        vc_unmap_q[0].hi = ALIAS_BASE + ALIAS_SIZE;
+        vc_nunmap = 1;
+    }
+    atomic_fetch_add(&vc_unmap_epoch, 1);
+    pthread_mutex_unlock(&vc_unmap_lock);
     uint64_t end = addr + size;
     VImp dead[64];
     int ndead = 0;
@@ -4965,10 +5023,19 @@ static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it
     return true;
 }
 
-// The page tables (vc_page_gen / vc_page_gpu) exist whenever the OS gives write tracking: the vertex cache and the
-// texture upload checks (vk_pages_changed) share them. Each write tracking query resets the OS bits, so every query
-// stamps the pages it saw written with a new generation, and each user compares against the generation it last saw.
-static int pt_state = -1;  // 1: tracking, 0: none
+// The page tables (vc_page_gen / vc_page_gpu and sparse 2 MiB VAMM leaves) exist whenever the OS gives write tracking:
+// the vertex cache and the texture upload checks (vk_pages_changed) share them. Each write tracking query resets the
+// OS bits, so every query stamps the pages it saw written with a new generation, and each user compares against the
+// generation it last saw.
+#define VAMM_PT_SHIFT 21  // 2 MiB leaf -> 512 x 4 KiB pages
+#define VAMM_PT_PAGES (1u << (VAMM_PT_SHIFT - 12))
+typedef struct { uint32_t gen[VAMM_PT_PAGES]; uint8_t gpu[VAMM_PT_PAGES]; } VammPtLeaf;
+static VammPtLeaf **vamm_pt;
+static pthread_mutex_t pt_lock = PTHREAD_MUTEX_INITIALIZER;
+static int pt_state = -1;       // 1: heap tracking, 0: none
+static int pt_vamm_state = -1;  // 1: ALIAS_BASE tracking, 0: none
+static uint64_t vc_seen_unmap_epoch;
+
 static bool pt_init(void) {
     if (pt_state >= 0) return pt_state;
     uint64_t pg = VC_PAGE, one;
@@ -4981,26 +5048,142 @@ static bool pt_init(void) {
     return true;
 }
 
+static bool pt_vamm_init(void) {
+    if (pt_vamm_state >= 0) return pt_vamm_state;
+    uint64_t pg = VC_PAGE, one;
+    int n = plat_written_pages(ALIAS_BASE, VC_PAGE, &one, 1, &pg);
+    pt_vamm_state = n >= 0 && pg == VC_PAGE;
+    if (!pt_vamm_state) {
+        LOG("[vk] no VAMM page write tracking (%d, page %llu)\n", n, (unsigned long long)pg);
+        return false;
+    }
+    if (!vamm_pt) vamm_pt = calloc(ALIAS_SIZE >> VAMM_PT_SHIFT, sizeof *vamm_pt);
+    VammPtLeaf *leaf = calloc(1, sizeof *leaf);
+    if (vamm_pt && leaf) {
+        vamm_pt[0] = leaf;
+        leaf->gen[0] = ++vc_gen;
+    }
+    LOG("[vk] VAMM page write tracking enabled over %llx..%llx\n",
+        (unsigned long long)ALIAS_BASE, (unsigned long long)(ALIAS_BASE + ALIAS_SIZE));
+    return true;
+}
+
+static bool pt_init_for(uint64_t addr, uint64_t size) {
+    if (!size) return false;
+    if (addr >= HEAP_BASE && addr - HEAP_BASE < HEAP_MAX && size <= HEAP_MAX - (addr - HEAP_BASE))
+        return pt_init();
+    if (addr >= ALIAS_BASE && addr - ALIAS_BASE < ALIAS_SIZE && size <= ALIAS_SIZE - (addr - ALIAS_BASE))
+        return pt_vamm_init();
+    return false;
+}
+
+static inline uint32_t *pt_page_gen(uint64_t p_addr, bool create) {
+    if (p_addr >= HEAP_BASE && p_addr - HEAP_BASE < HEAP_MAX)
+        return vc_page_gen ? &vc_page_gen[(p_addr - HEAP_BASE) / VC_PAGE] : NULL;
+    if (p_addr >= ALIAS_BASE && p_addr - ALIAS_BASE < ALIAS_SIZE && vamm_pt) {
+        uint64_t off = p_addr - ALIAS_BASE;
+        uint64_t idx = off >> VAMM_PT_SHIFT;
+        VammPtLeaf *leaf = vamm_pt[idx];
+        if (!leaf) {
+            if (!create) return NULL;
+            leaf = calloc(1, sizeof *leaf);
+            if (!leaf) return NULL;
+            vamm_pt[idx] = leaf;
+        }
+        return &leaf->gen[(off >> 12) & (VAMM_PT_PAGES - 1)];
+    }
+    return NULL;
+}
+
+static inline uint8_t *pt_page_gpu(uint64_t p_addr, bool create) {
+    if (p_addr >= HEAP_BASE && p_addr - HEAP_BASE < HEAP_MAX)
+        return vc_page_gpu ? &vc_page_gpu[(p_addr - HEAP_BASE) / VC_PAGE] : NULL;
+    if (p_addr >= ALIAS_BASE && p_addr - ALIAS_BASE < ALIAS_SIZE && vamm_pt) {
+        uint64_t off = p_addr - ALIAS_BASE;
+        uint64_t idx = off >> VAMM_PT_SHIFT;
+        VammPtLeaf *leaf = vamm_pt[idx];
+        if (!leaf) {
+            if (!create) return NULL;
+            leaf = calloc(1, sizeof *leaf);
+            if (!leaf) return NULL;
+            vamm_pt[idx] = leaf;
+        }
+        return &leaf->gpu[(off >> 12) & (VAMM_PT_PAGES - 1)];
+    }
+    return NULL;
+}
+
+static void vc_sync_unmaps(bool drop_vcache) {
+    uint64_t ep = atomic_load(&vc_unmap_epoch);
+    if (ep == vc_seen_unmap_epoch) return;
+    struct { uint64_t lo, hi; } q[VC_UNMAP_Q];
+    int n = 0;
+    pthread_mutex_lock(&vc_unmap_lock);
+    n = vc_nunmap;
+    if (n > 0) memcpy(q, vc_unmap_q, (size_t)n * sizeof q[0]);
+    vc_nunmap = 0;
+    vc_seen_unmap_epoch = atomic_load(&vc_unmap_epoch);
+    pthread_mutex_unlock(&vc_unmap_lock);
+    if (!n) return;
+    pthread_mutex_lock(&pt_lock);
+    uint32_t g = ++vc_gen;
+    for (int i = 0; i < n; i++) {
+        uint64_t lo = q[i].lo & ~(VC_PAGE - 1), hi = (q[i].hi + VC_PAGE - 1) & ~(VC_PAGE - 1);
+        if (drop_vcache) {
+            for (int s = 0; s < VC_TAB; s++) {
+                if (vc_tab[s].buf && vc_tab[s].lo < hi && vc_tab[s].hi > lo) vc_drop(&vc_tab[s]);
+            }
+        }
+        if (lo == ALIAS_BASE && hi == ALIAS_BASE + ALIAS_SIZE && vamm_pt) {
+            for (size_t k = 0; k < (ALIAS_SIZE >> VAMM_PT_SHIFT); k++) { free(vamm_pt[k]); vamm_pt[k] = NULL; }
+        } else {
+            for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+                uint32_t *gp = pt_page_gen(a, false);
+                uint8_t *gpu = pt_page_gpu(a, false);
+                if (gp) *gp = g;
+                if (gpu) *gpu = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pt_lock);
+}
+
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
-// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside the heap, or pages the GPU writes).
+// 0: no CPU write since, 1: written, -1: unknown (no tracking, outside tracked space, or pages the GPU writes).
 // *now: the generation to pass next time.
 // (gpu_unknown: pages the GPU writes answer -1 - the upload checks; the storage write watch asks about the CPU alone)
 static int pages_written(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now, bool gpu_unknown) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
-    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    if (!pt_init_for(addr, size)) return -1;
+    vc_sync_unmaps(false);
+    uint64_t lo = addr & ~(VC_PAGE - 1), hi = (addr + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     static uint64_t pages[4096];
     uint64_t pg = VC_PAGE;
-    int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
+    int n = plat_written_pages(lo, hi - lo, pages, 4096, &pg);
     if (n < 0) return -1;
+    pthread_mutex_lock(&pt_lock);
     uint32_t g = ++vc_gen;
-    if (n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
-    else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+    if (n >= 4096) {
+        for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+            uint32_t *gp = pt_page_gen(a, true);
+            if (gp) *gp = g;
+        }
+    } else {
+        for (int k = 0; k < n; k++) {
+            uint32_t *gp = pt_page_gen(pages[k], true);
+            if (gp) *gp = g;
+        }
+    }
     *now = g;
     int changed = 0;
-    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
-        if (gpu_unknown && vc_page_gpu[p]) return -1;
-        if (vc_page_gen[p] > since) changed = 1;
+    for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+        if (gpu_unknown) {
+            uint8_t *gpu = pt_page_gpu(a, false);
+            if (gpu && *gpu) { pthread_mutex_unlock(&pt_lock); return -1; }
+        }
+        uint32_t *gp = pt_page_gen(a, false);
+        if (gp && *gp > since) changed = 1;
     }
+    pthread_mutex_unlock(&pt_lock);
     return changed;
 }
 int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now) { return pages_written(addr, size, since, now, true); }
@@ -5009,16 +5192,27 @@ static int pages_cpu_written(uint64_t addr, uint64_t size, uint32_t since, uint3
 // Pages [addr, addr+size) stamped written after generation `since` by the looks so far (no OS query: the caller just
 // looked at them). 1 yes, 0 no, -1 no tracking.
 static int pages_seen_written(uint64_t addr, uint64_t size, uint32_t since) {
-    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
-    for (uint64_t p = (addr - HEAP_BASE) / VC_PAGE; p < (addr - HEAP_BASE + size + VC_PAGE - 1) / VC_PAGE; p++)
-        if (vc_page_gen[p] > since) return 1;
+    if (!pt_init_for(addr, size)) return -1;
+    uint64_t lo = addr & ~(VC_PAGE - 1), hi = (addr + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    pthread_mutex_lock(&pt_lock);
+    for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+        uint32_t *gp = pt_page_gen(a, false);
+        if (gp && *gp > since) { pthread_mutex_unlock(&pt_lock); return 1; }
+    }
+    pthread_mutex_unlock(&pt_lock);
     return 0;
 }
 
-// Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.
+// Guest pages [lo, hi) (full 64-bit addresses) written by the GPU: never cached from now on.
 static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
-    if (!pt_init()) return;
-    for (uint64_t p = lo / VC_PAGE; p < (hi + VC_PAGE - 1) / VC_PAGE && p < HEAP_MAX / VC_PAGE; p++) vc_page_gpu[p] = 1;
+    if (!pt_init_for(lo, hi - lo)) return;
+    uint64_t p0 = lo & ~(VC_PAGE - 1), p1 = (hi + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    pthread_mutex_lock(&pt_lock);
+    for (uint64_t a = p0; a < p1; a += VC_PAGE) {
+        uint8_t *gpu = pt_page_gpu(a, true);
+        if (gpu) *gpu = 1;
+    }
+    pthread_mutex_unlock(&pt_lock);
     vc_epoch++;
 }
 
@@ -5026,7 +5220,10 @@ static void vc_mark_gpu(uint64_t lo, uint64_t hi) {
 static void vc_mark_sbufs(int stage) {
     for (int i = 0; i < 16; i++) {
         uint64_t a = sbufs(stage)[i].addr, sz = sbufs(stage)[i].size;  // (overlap: the copy, where the shader wrote)
-        if (a >= HEAP_BASE && sz && a - HEAP_BASE < HEAP_MAX) vc_mark_gpu(a - HEAP_BASE, a - HEAP_BASE + sz);
+        if (!sz) continue;
+        if ((a >= HEAP_BASE && a - HEAP_BASE < HEAP_MAX && sz <= HEAP_MAX - (a - HEAP_BASE)) ||
+            (a >= ALIAS_BASE && a - ALIAS_BASE < ALIAS_SIZE && sz <= ALIAS_SIZE - (a - ALIAS_BASE)))
+            vc_mark_gpu(a, a + sz);
     }
 }
 
@@ -5040,14 +5237,22 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             LOG("[vk] vertex cache off: integrated GPU\n");
             vc_on = 0;
         }
-        if (vc_on && !pt_init()) {
+        bool ok = vamm_mode ? pt_vamm_init() : pt_init();
+        if (vc_on && !ok) {
             LOG("[vk] vertex cache off: no page write tracking\n");
             vc_on = 0;
         }
     }
-    if (!vc_on || (!gmem_buf && !gc_lazy) || size > VC_MAX_RANGE) return false;
-    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
-    if (!gmem_covers(lo, hi - lo)) return false;
+    if (!vc_on || !size || size > VC_MAX_RANGE) return false;
+    if (vamm_mode) {
+        if (!gc_lazy || addr < ALIAS_BASE || addr - ALIAS_BASE >= ALIAS_SIZE || size > ALIAS_SIZE - (addr - ALIAS_BASE))
+            return false;
+    } else {
+        if ((!gmem_buf && !gc_lazy) || addr < HEAP_BASE || addr - HEAP_BASE >= HEAP_MAX || size > HEAP_MAX - (addr - HEAP_BASE))
+            return false;
+    }
+    vc_sync_unmaps(true);
+    uint64_t lo = addr & ~(VC_PAGE - 1), hi = (addr + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     uint64_t pend = vk_pending_seq();
     uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
@@ -5058,7 +5263,9 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         if (!c->buf && free_slot == ~0u) free_slot = slot;
         if (c->buf && c->used_seq < pend && (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
     }
-    if (!e) {  // a new range: its own device-local buffer (gen 0: copied whole at the submission)
+    if (!e) {  // a new range: check coverage only on miss, then give it a device-local buffer (gen 0: copied whole at submission)
+        bool covered = vamm_mode ? vamm_covers(lo, hi - lo) : gmem_covers(lo - HEAP_BASE, hi - lo);
+        if (!covered) return false;
         if (vc_npend == VC_TAB) return false;
         if (vc_ndead) vc_free_dead(false);
         if (free_slot == ~0u) {
@@ -5081,7 +5288,12 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     }
     if (e->epoch != vc_epoch) {  // (pages turned GPU-written since: is this range one of them?)
         e->gpu = false;
-        for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE && !e->gpu; p++) e->gpu = vc_page_gpu[p];
+        pthread_mutex_lock(&pt_lock);
+        for (uint64_t a = lo; a < hi && !e->gpu; a += VC_PAGE) {
+            uint8_t *gpu = pt_page_gpu(a, false);
+            if (gpu && *gpu) e->gpu = true;
+        }
+        pthread_mutex_unlock(&pt_lock);
         e->epoch = vc_epoch;
     }
     if (e->gpu) { prof_vc_bypass++; return false; }
@@ -5091,7 +5303,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     }
     prof_vc_hits++;
     *buf = e->buf;
-    *off = addr - HEAP_BASE - lo;
+    *off = addr - lo;
     return true;
 }
 
@@ -5105,20 +5317,38 @@ static int vc_pend_cmp(const void *a, const void *b) {
 // ~64 pages: ranges closer than that share one) - and their copies into the cache, ahead of the draws.
 void vc_flush(void) {
     if (!vc_npend) return;
+    vc_sync_unmaps(true);
     qsort(vc_pend, (size_t)vc_npend, sizeof vc_pend[0], vc_pend_cmp);
     uint32_t g = ++vc_gen;
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
     for (int i = 0; i < vc_npend;) {
+        if (!vc_tab[vc_pend[i]].buf) { i++; continue; }
         uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
+        bool in_heap = lo >= HEAP_BASE;
         int j = i + 1;
-        for (; j < vc_npend && vc_tab[vc_pend[j]].lo <= hi + 64 * VC_PAGE; j++)
-            if (vc_tab[vc_pend[j]].hi > hi) hi = vc_tab[vc_pend[j]].hi;
+        for (; j < vc_npend; j++) {
+            VcEnt *ej = &vc_tab[vc_pend[j]];
+            if (!ej->buf) continue;
+            if ((ej->lo >= HEAP_BASE) != in_heap || ej->lo > hi + 64 * VC_PAGE) break;
+            if (ej->hi > hi) hi = ej->hi;
+        }
         uint64_t pg = VC_PAGE;
-        int n = plat_written_pages(HEAP_BASE + lo, hi - lo, pages, 4096, &pg);
+        int n = plat_written_pages(lo, hi - lo, pages, 4096, &pg);
         prof_vc_queries++;
-        if (n < 0 || n >= 4096) for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;  // (all)
-        else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+        pthread_mutex_lock(&pt_lock);
+        if (n < 0 || n >= 4096) {
+            for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+                uint32_t *gp = pt_page_gen(a, true);
+                if (gp) *gp = g;
+            }
+        } else {
+            for (int k = 0; k < n; k++) {
+                uint32_t *gp = pt_page_gen(pages[k], true);
+                if (gp) *gp = g;
+            }
+        }
+        pthread_mutex_unlock(&pt_lock);
         if (n > 0) prof_vc_scan_pages += (uint64_t)n;
         i = j;
     }
@@ -5126,15 +5356,21 @@ void vc_flush(void) {
     VkCommandBuffer cb = vk_upload_cmd();
     for (int i = 0; i < vc_npend; i++) {
         VcEnt *e = &vc_tab[vc_pend[i]];
+        if (!e->buf) continue;
+        uint64_t gbase = e->lo >= HEAP_BASE ? HEAP_BASE : ALIAS_BASE;
         VkBufferCopy cp[64];
         int nc = 0;
-        for (uint64_t p = e->lo / VC_PAGE; p < e->hi / VC_PAGE; p++) {
-            if (e->gen && vc_page_gen[p] <= e->gen) continue;
-            uint64_t o = p * VC_PAGE;
+        pthread_mutex_lock(&pt_lock);
+        for (uint64_t a = e->lo; a < e->hi; a += VC_PAGE) {
+            uint32_t *gp = pt_page_gen(a, false);
+            uint32_t pgen = gp ? *gp : 0;
+            if (e->gen && pgen <= e->gen) continue;
+            uint64_t o = a - gbase;
             if (nc && cp[nc - 1].srcOffset + cp[nc - 1].size == o) { cp[nc - 1].size += VC_PAGE; continue; }
-            if (nc == 64) { nc = 1; cp[0] = (VkBufferCopy){e->lo, 0, e->hi - e->lo}; break; }  // (scattered: the whole range)
-            cp[nc++] = (VkBufferCopy){o, o - e->lo, VC_PAGE};
+            if (nc == 64) { nc = 1; cp[0] = (VkBufferCopy){e->lo - gbase, 0, e->hi - e->lo}; break; }  // (scattered: the whole range)
+            cp[nc++] = (VkBufferCopy){o, a - e->lo, VC_PAGE};
         }
+        pthread_mutex_unlock(&pt_lock);
         if (nc) {
             gmem_copy(cb, e->buf, cp, nc, false);
             for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
@@ -5144,10 +5380,9 @@ void vc_flush(void) {
     vc_npend = 0;
 }
 
-// Vertex / index data from the imported guest heap (renderer.m bind_guest reads g_guest_buffer the same way): the
-// device-local cache above, else read in place - no per-draw copy, no index scan for the copy size. The game fences its
-// CPU writes as on the Switch. Falls back to copies outside the heap or without the import; LARECOMP_VK_COPY_VERTICES=1
-// forces copies.
+// Vertex / index data from the imported guest heap / VAMM: the device-local cache above, else read in place - no
+// per-draw copy, no index scan for the copy size. The game fences its CPU writes as on the Switch. Falls back to
+// copies outside tracked ranges or without the import; LARECOMP_VK_COPY_VERTICES=1 forces copies.
 static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {  // kind: 0 vertex, 1 index (bind_note)
     static int env = -2;
     if (env == -2) {
@@ -5155,11 +5390,30 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
         env = e ? (atoi(e) != 0 ? 1 : 0) : -1;
     }
     bool copy = env >= 0 ? (env != 0) : g_settings.vk_copy_vertices;
-    if (copy || addr < HEAP_BASE) return false;
+    if (copy || !size) return false;
+    if (vamm_mode) {
+        if (addr < ALIAS_BASE || addr - ALIAS_BASE >= ALIAS_SIZE || size > ALIAS_SIZE - (addr - ALIAS_BASE)) return false;
+        bind_note(kind, addr, size);
+        if (vcache_lookup(addr, size, buf, off)) return true;
+        if (!vamm_covers(addr, size)) return false;
+        pthread_mutex_lock(&vimp_lock);
+        for (int i = 0; i < nvimp; i++) {
+            if (vimp[i].addr <= addr && vimp[i].addr + vimp[i].size >= addr + size) {
+                vimp[i].last_seq = vk_pending_seq();
+                *buf = vimp[i].buf;
+                *off = addr - vimp[i].addr;
+                pthread_mutex_unlock(&vimp_lock);
+                return true;
+            }
+        }
+        pthread_mutex_unlock(&vimp_lock);
+        return false;
+    }
+    if (addr < HEAP_BASE) return false;
     bind_note(kind, addr, size);
     if (gc_lazy) {
         uint64_t o = addr - HEAP_BASE;
-        if (!size || o + size > HEAP_MAX) return false;
+        if (o + size > HEAP_MAX) return false;
         int k = (int)(o >> gc_shift);
         if ((int)((o + size - 1) >> gc_shift) != k || !gmem_covers(o, size)) return false;  // (crossing chunks: copied)
         if (vcache_lookup(addr, size, buf, off)) return true;
@@ -5226,6 +5480,20 @@ void vk_exec_reset(void) {
     vc_free_dead(true);
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
+    if (vamm_pt) {
+        for (size_t i = 0; i < (ALIAS_SIZE >> VAMM_PT_SHIFT); i++) { free(vamm_pt[i]); vamm_pt[i] = NULL; }
+        pt_vamm_state = -1;
+    }
+    pthread_mutex_lock(&vc_unmap_lock);
+    vc_nunmap = 0;
+    pthread_mutex_unlock(&vc_unmap_lock);
+    for (int i = 0; i < nchunks; i++) vmaDestroyBuffer(g_vk.vma, chunks[i].buf, chunks[i].mem);
+    free(chunks);
+    chunks = NULL;
+    nchunks = 0;
+    active = -1;
+    ring_bytes = 0;
+    ring_sysmem = ring_logged_bar = ring_logged_sysmem = false;
     vc_epoch++;
     snap_reset();  // (overlap: the storage copies' ring follows the heap, decided again once it is set up)
     st_defaults();

@@ -727,7 +727,7 @@ static void tab_advanced_v13(float scale, bool in_game) {
         opt_indent(1);
         if (opt_toggle(ui_tr(STR_OPT_VK_WAIT_PIPES), &g_settings.vk_wait_pipes, true, ui_tr(STR_OPT_VK_WAIT_PIPES_DESC)))
             settings_save();
-        if (opt_toggle(ui_tr(STR_OPT_VK_COPY_VERTS), &g_settings.vk_copy_vertices, true, ui_tr(STR_OPT_VK_COPY_VERTS_DESC)))
+        if (opt_toggle(ui_tr(STR_OPT_VK_COPY_VERTS), &g_settings.vk_copy_vertices, false, ui_tr(STR_OPT_VK_COPY_VERTS_DESC)))
             settings_save();
         if (opt_toggle(ui_tr(STR_OPT_VK_OVERLAP), &g_settings.vk_gpu_overlap, true, ui_tr(STR_OPT_VK_OVERLAP_DESC)))
             settings_save();

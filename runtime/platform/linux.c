@@ -571,3 +571,5 @@ bool plat_onedrive_synced(const char *dir) { (void)dir; return false; }
 // End the process at once, skipping the library teardown: as on Windows, the GPU driver's threads crashed in exit()
 // while the game's threads still submitted work.
 void plat_terminate(void) { _exit(0); }
+
+#include "posix_fiber.h"
