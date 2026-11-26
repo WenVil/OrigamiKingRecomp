@@ -25,6 +25,7 @@
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 uint32_t maxwell_gmem_chunk_shift;  // 0: one buffer for the whole heap (GLSL; shader.h)
 bool maxwell_gmem_lazy;
+bool maxwell_gmem_vamm;
 bool maxwell_gmem_fs_miss;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
@@ -33,6 +34,7 @@ const uint8_t *maxwell_dbg_vs;
 
 #define RZ 255
 #define LMEM_WORDS 256  // local memory per invocation (1 KB)
+#define SMEM_WORDS 8192  // compute workgroup shared memory (32 KB)
 #define PT 7
 
 typedef struct {
@@ -118,6 +120,7 @@ typedef struct {
     // GLSL (fields kept last: the MSL path's layout, including its out-of-range reg_used writes, is unchanged)
     bool glsl;               // emit Vulkan GLSL: dialect-specific constructs here, the rest via glsl_rewrite()
     bool uses_gmem_store;    // STG present: the gmem buffer is not readonly
+    bool uses_shared;        // LDS / STS present (STAGE_COMPUTE)
     uint32_t cbuf_need[18];  // highest constant vec4 index + 1 per cbuf (array size of the GLSL block)
 } Ctx;
 
@@ -883,6 +886,130 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
     write_tex_result(c, slot, call, mask, d, RZ, false, false);
 }
 
+// TLD4: texture gather (4 samples of component comp). off_mode: 0 none, 1 aoffi, 2 ptp (4 per-texel offsets in b, b+1).
+static void emit_tld4(Ctx *c, uint64_t w) {
+    int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8), b = (int)bits(w, 20, 8);
+    uint32_t index = (uint32_t)bits(w, 36, 13);
+    int target = (int)bits(w, 29, 2);
+    bool array = bits(w, 28, 1), dc = bits(w, 50, 1);
+    int off_mode = (int)bits(w, 54, 2), comp = (int)bits(w, 56, 2);
+    uint32_t mask = (uint32_t)bits(w, 31, 4);
+    int type = target == 0 ? (array ? TEXTYPE_1D_ARRAY : TEXTYPE_1D)
+             : target == 1 ? (array ? TEXTYPE_2D_ARRAY : TEXTYPE_2D)
+             : target == 2 ? TEXTYPE_3D
+                           : (array ? TEXTYPE_CUBE_ARRAY : TEXTYPE_CUBE);
+    int slot = tex_slot(c, index, type, dc, array);
+    int ar = a;
+    char layer[96] = "";
+    if (array) {
+        const char *lr = ar < RZ ? R(ar) : "0u";
+        if (c->glsl) sprintf(layer, "min(%s, uint(tsize%d(0).z) - 1u)", lr, slot);
+        else sprintf(layer, "min(%s, t%d.get_array_size() - 1u)", lr, slot);
+        ar++;
+    }
+    int pr = b;
+    int off_r = (off_mode == 1) ? pr++ : RZ;
+    int ptp0 = (off_mode == 2) ? pr++ : RZ;
+    int ptp1 = (off_mode == 2) ? pr++ : RZ;
+    int dref_r = dc ? pr++ : RZ;
+    const char *u = ar < RZ ? F(R(ar)) : "0.0f";
+    const char *v = (ar + 1) < RZ ? F(R(ar + 1)) : "0.0f";
+    const char *z = (ar + 2) < RZ ? F(R(ar + 2)) : "0.0f";
+    const char *dref = (dref_r < RZ) ? F(R(dref_r)) : "0.0f";
+    if (c->glsl) {
+        if (c->fail) return;
+        if (dc && type == TEXTYPE_3D) { fail(c, "3d shadow texture"); return; }
+        if (array && type != TEXTYPE_1D_ARRAY && type != TEXTYPE_2D_ARRAY && type != TEXTYPE_CUBE_ARRAY) {
+            fail(c, "array lookup on a 3d texture");
+            return;
+        }
+        if (off_mode == 3) { fail(c, "tld4 off_mode 3"); return; }
+        if (target == 0 || target == 2) {
+            // GLSL textureGather does not support 1D/3D samplers; sample at level 0.
+            char co0[512], co1[512], co2[512], gcall[2048];
+            strcpy(co0, u); strcpy(co1, v); strcpy(co2, z);
+            const char *cos[3] = {co0, co1, co2};
+            glsl_sample(c, gcall, slot, cos, array ? layer : NULL, dc ? dref : NULL, 1, "0.0f", NULL);
+            write_tex_result(c, slot, gcall, mask, d, RZ, false, false);
+            return;
+        }
+        bool cube = (target == 3);
+        if (off_mode == 2 && !cube) {
+            const char *p0 = ptp0 < RZ ? R(ptp0) : "0u", *p1 = ptp1 < RZ ? R(ptp1) : "0u";
+            bool scale = c->stage != STAGE_VERTEX;
+            if (scale) c->uses_rscale = true;
+            sp(&c->body, "    { vec2 guv_ = vec2(%s, %s); vec2 gsz_ = vec2(tsize%d(0).xy); uint gp0_ = %s; uint gp1_ = %s;\n",
+               u, v, slot, p0, p1);
+            sp(&c->body, "      float4 t = float4(\n");
+            for (int k = 0; k < 4; k++) {
+                const char *src = k < 2 ? "gp0_" : "gp1_";
+                int shx = (k & 1) * 16, shy = shx + 8;
+                char uv_k[512];
+                if (scale)
+                    snprintf(uv_k, sizeof uv_k, "uvs(guv_ + vec2(float(sx8(%s >> %du)), float(sx8(%s >> %du))) / gsz_, rscale[%d])",
+                             src, shx, src, shy, slot + 1);
+                else
+                    snprintf(uv_k, sizeof uv_k, "(guv_ + vec2(float(sx8(%s >> %du)), float(sx8(%s >> %du))) / gsz_)",
+                             src, shx, src, shy);
+                char P[700];
+                if (array) snprintf(P, sizeof P, "vec3(%s, float(%s))", uv_k, layer);
+                else snprintf(P, sizeof P, "%s", uv_k);
+                if (dc) sp(&c->body, "        textureGather(t%d, %s, %s).w%s\n", slot, P, dref, k < 3 ? "," : "");
+                else sp(&c->body, "        textureGather(t%d, %s, %d).w%s\n", slot, P, comp, k < 3 ? "," : "");
+            }
+            sp(&c->body, "      );\n");
+            int n = 0;
+            for (int ci = 0; ci < 4; ci++) {
+                if (!(mask & (1u << ci))) continue;
+                int r = (d == RZ || d + n >= RZ) ? RZ : d + n;
+                n++;
+                if (r != RZ) { c->reg_used[r] = 1; sp(&c->body, "      r%d = as_type<uint>(t[%d]);\n", r, ci); }
+            }
+            sp(&c->body, "    }\n");
+            return;
+        }
+        char xs[1600], P[2000], gcall[2400];
+        if (cube) {
+            snprintf(xs, sizeof xs, "vec3(%s, %s, %s)", u, v, z);
+        } else {
+            if (off_mode == 1 && off_r < RZ) {
+                const char *orv = R(off_r);
+                snprintf(xs, sizeof xs, "(vec2(%s, %s) + vec2(ivec2(int(%s << 28) >> 28, int(%s << 24) >> 28)) / vec2(tsize%d(0).xy))",
+                         u, v, orv, orv, slot);
+            } else {
+                snprintf(xs, sizeof xs, "vec2(%s, %s)", u, v);
+            }
+            if (c->stage != STAGE_VERTEX) {
+                char wbuf[1700];
+                snprintf(wbuf, sizeof wbuf, "uvs(%s, rscale[%d])", xs, slot + 1);
+                strcpy(xs, wbuf);
+                c->uses_rscale = true;
+            }
+        }
+        if (array) snprintf(P, sizeof P, "vec%d(%s, float(%s))", cube ? 4 : 3, xs, layer);
+        else snprintf(P, sizeof P, "%s", xs);
+        if (dc) snprintf(gcall, sizeof gcall, "textureGather(t%d, %s, %s)", slot, P, dref);
+        else snprintf(gcall, sizeof gcall, "textureGather(t%d, %s, %d)", slot, P, comp);
+        write_tex_result(c, slot, gcall, mask, d, RZ, false, false);
+        return;
+    }
+    static const char *const mcomp[] = {"x", "y", "z", "w"};
+    char cexpr[420], call[1024];
+    int ncoord = target == 0 ? 1 : target == 1 ? 2 : 3;
+    const char *vec = ncoord == 1 ? "" : ncoord == 2 ? "float2" : "float3";
+    if (ncoord == 2 && c->stage != STAGE_VERTEX) { snprintf(cexpr, sizeof cexpr, "uvs(float2(%s, %s), rscale[%d])", u, v, slot + 1); c->uses_rscale = true; }
+    else if (ncoord == 1) snprintf(cexpr, sizeof cexpr, "%s", u);
+    else if (ncoord == 2) snprintf(cexpr, sizeof cexpr, "%s(%s, %s)", vec, u, v);
+    else snprintf(cexpr, sizeof cexpr, "%s(%s, %s, %s)", vec, u, v, z);
+    if (target == 1 || target == 3) {
+        if (dc) sprintf(call, "t%d.gather_compare(s%d, %s%s%s, %s)", slot, slot, cexpr, array ? ", " : "", layer, dref);
+        else sprintf(call, "t%d.gather(s%d, %s%s%s, int2(0), component::%s)", slot, slot, cexpr, array ? ", " : "", layer, mcomp[comp]);
+    } else {
+        sprintf(call, "t%d.sample(s%d, %s%s%s)", slot, slot, cexpr, array ? ", " : "", layer);
+    }
+    write_tex_result(c, slot, call, mask, d, RZ, false, false);
+}
+
 // ------------------------------------------------------------------ instruction translation
 // The game's light-culling compute shader (a 30x17 grid of 64-pixel tiles for the tiled lighting of interiors and
 // caves) turns a tile's pixel column into a view direction with the screen height alone: x = px * 2 / height -
@@ -1005,6 +1132,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         emit_tex(c, w, false);
     } else if (OPM(0xdeb8000000000000ull, 0xfff8000000000000ull)) {  // TEX.B (bindless)
         emit_tex(c, w, true);
+    } else if (OPM(0xc838000000000000ull, 0xfc38000000000000ull)) {  // TLD4
+        emit_tld4(c, w);
     } else if (OPM(0xdf48000000000000ull, 0xfff8000000000000ull)) {  // TXQ
         uint32_t index = (uint32_t)bits(w, 36, 13);
         int qt = (int)bits(w, 22, 6);
@@ -1413,7 +1542,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         case 0x25: set_reg(c, d, "ctaid.x"); break;
         case 0x26: set_reg(c, d, "ctaid.y"); break;
         case 0x27: set_reg(c, d, "ctaid.z"); break;
-        case 0x00: set_reg(c, d, "0u"); break;
+        case 0x00: set_reg(c, d, c->glsl ? "gl_SubgroupInvocationID" : "0u"); break;
+        case 0x38: set_reg(c, d, c->glsl ? "gl_SubgroupEqMask.x" : "0u /* sr 0x38 */"); break;
+        case 0x39: set_reg(c, d, c->glsl ? "gl_SubgroupLtMask.x" : "0u /* sr 0x39 */"); break;
+        case 0x3a: set_reg(c, d, c->glsl ? "gl_SubgroupLeMask.x" : "0u /* sr 0x3a */"); break;
+        case 0x3b: set_reg(c, d, c->glsl ? "gl_SubgroupGtMask.x" : "0u /* sr 0x3b */"); break;
+        case 0x3c: set_reg(c, d, c->glsl ? "gl_SubgroupGeMask.x" : "0u /* sr 0x3c */"); break;
         default: sprintf(t, "0u /* sr %#x */", sr); set_reg(c, d, t);
         }
     } else if (OPM(0x5c30000000000000ull, 0xfff8000000000000ull) || OPM(0x4c30000000000000ull, 0xfff8000000000000ull) ||
@@ -1492,6 +1626,32 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         else sprintf(t, "uint((v << s) >> 32)");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = %s;\n", d, t); }
         sp(&c->body, "    }\n");
+    } else if (OPM(0x5bd0000000000000ull, 0xfff8000000000000ull) || OPM(0x4bd0000000000000ull, 0xfff0000000000000ull) ||
+               OPM(0x36d0000000000000ull, 0xfef8000000000000ull)) {  // LEA (low)
+        bool neg = bits(w, 45, 1), x = bits(w, 46, 1), wcc = bits(w, 47, 1);
+        int pd = (int)bits(w, 48, 3), sh = (int)bits(w, 39, 5);
+        if (x || wcc) c->uses_cc = true;
+        const char *av = R(a), *bv = B(false);
+        sp(&c->body, "    { uint ls = (%s << %du);%s ulong sum = ulong(ls) + ulong(%s)%s;\n",
+           av, sh, neg ? " ls = 0u - ls;" : "", bv, x ? " + ulong(cc)" : "");
+        if (wcc || pd != PT) sp(&c->body, "      uint cout = uint(sum >> 32) & 1u;\n");
+        if (wcc) sp(&c->body, "      cc = cout;\n");
+        if (pd != PT) { c->pred_used[pd] = 1; sp(&c->body, "      p%d = (cout != 0u);\n", pd); }
+        if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
+        sp(&c->body, "    }\n");
+    } else if (OPM(0x5bd8000000000000ull, 0xfff8000000000000ull)) {  // LEA.HI
+        bool neg = bits(w, 37, 1), x = bits(w, 38, 1), wcc = bits(w, 47, 1);
+        int pd = (int)bits(w, 48, 3), sh = (int)bits(w, 28, 5), hc = (int)bits(w, 39, 8);
+        if (x || wcc) c->uses_cc = true;
+        const char *av = R(a), *cv = R(hc), *bv = B(false);
+        sp(&c->body, "    { ulong pk = (ulong(%s) << 32) | ulong(%s); uint ls = %du != 0u ? uint(pk >> %du) : %s;%s "
+                     "ulong sum = ulong(ls) + ulong(%s)%s;\n",
+           cv, av, sh, 32 - sh, cv, neg ? " ls = 0u - ls;" : "", bv, x ? " + ulong(cc)" : "");
+        if (wcc || pd != PT) sp(&c->body, "      uint cout = uint(sum >> 32) & 1u;\n");
+        if (wcc) sp(&c->body, "      cc = cout;\n");
+        if (pd != PT) { c->pred_used[pd] = 1; sp(&c->body, "      p%d = (cout != 0u);\n", pd); }
+        if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
+        sp(&c->body, "    }\n");
     } else if (OPM(0xeed0000000000000ull, 0xfff8000000000000ull) || OPM(0xeed8000000000000ull, 0xfff8000000000000ull)) {  // LDG / STG
         bool store = bits(w, 51, 1);
         bool wide = bits(w, 45, 1);
@@ -1508,6 +1668,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
         bool lazy_wide = c->glsl && maxwell_gmem_chunk_shift && maxwell_gmem_lazy && nw > 1;  // (one chunk check per access)
+        bool vamm = c->glsl && maxwell_gmem_vamm;
         if (c->glsl && c->stage == STAGE_COMPUTE) {
             // Compute (Vulkan): the guest heap is host memory across PCIe on a discrete GPU, and a shader storing to
             // it in a loop crawls (the little chain chomps in Madam MeowMeow's house: ~4 ms a dispatch, ~0.07 ms without
@@ -1518,20 +1679,20 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             static const char *const gl_small[] = {
                 "(%s >> (uint(ga & 3ul) * 8u)) & 0xFFu", "uint(sx8(%s >> (uint(ga & 3ul) * 8u)))",
                 "(%s >> (uint(ga & 2ul) * 8u)) & 0xFFFFu", "uint(sx16(%s >> (uint(ga & 2ul) * 8u)))"};
-            sp(&c->body, "      uint fw = ok ? %s(uint(ga)) : 0xFFFFFFFFu;\n", store ? "gfindw" : "gfind");  // (a store: flags its range)
+            sp(&c->body, "      uint fw = ok ? %s(%s) : 0xFFFFFFFFu;\n", store ? "gfindw" : "gfind", vamm ? "ga" : "uint(ga)");  // (a store: flags its range)
             if (!store) {
                 if (size < 4) {
                     if (d != RZ) {
                         char fast[160], slow[160];
                         snprintf(fast, sizeof fast, gl_small[size], "gfast_.w[fw]");
-                        snprintf(slow, sizeof slow, gl_small[size], "GMR(uint(ga >> 2))");
+                        snprintf(slow, sizeof slow, gl_small[size], vamm ? "GMR(ga >> 2)" : "GMR(uint(ga >> 2))");
                         c->reg_used[d] = 1;
                         sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? %s : ok ? %s : 0u;\n", d, fast, slow);
                     }
                 } else if (lazy_wide) {
                     sp(&c->body, "      { uvec%d t = fw != 0xFFFFFFFFu ? uvec%d(", nw, nw);
                     for (int k = 0; k < nw; k++) sp(&c->body, "%sgfast_.w[fw + %du]", k ? ", " : "", k);
-                    sp(&c->body, ") : ok ? GMR%d(uint(ga >> 2)) : uvec%d(0u);\n", nw, nw);
+                    sp(&c->body, vamm ? ") : ok ? GMR%d(ga >> 2) : uvec%d(0u);\n" : ") : ok ? GMR%d(uint(ga >> 2)) : uvec%d(0u);\n", nw, nw);
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "        r%d = t[%d];\n", d + k, k); }
                     sp(&c->body, "      }\n");
@@ -1539,7 +1700,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) {
                             c->reg_used[d + k] = 1;
-                            sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? GMR(uint(ga >> 2) + %du) : 0u;\n",
+                            sp(&c->body,
+                               vamm ? "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? GMR((ga >> 2) + ulong(%du)) : 0u;\n"
+                                    : "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? GMR(uint(ga >> 2) + %du) : 0u;\n",
                                d + k, k, k);
                         }
                 }
@@ -1551,16 +1714,20 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                     const char *bm = size < 2 ? "3ul" : "2ul";
                     sp(&c->body, "      if (ok) { uint sh = uint(ga & %s) * 8u; uint v = (%s & 0x%xu) << sh;\n", bm, R(d), m);
                     sp(&c->body, "        if (fw != 0xFFFFFFFFu) { atomicAnd(gfast_.w[fw], ~(0x%xu << sh)); atomicOr(gfast_.w[fw], v); }\n", m);
-                    sp(&c->body, "        else { GMAND(uint(ga >> 2), ~(0x%xu << sh)); GMOR(uint(ga >> 2), v); } }\n", m);
+                    sp(&c->body,
+                       vamm ? "        else { GMAND(ga >> 2, ~(0x%xu << sh)); GMOR(ga >> 2, v); } }\n"
+                            : "        else { GMAND(uint(ga >> 2), ~(0x%xu << sh)); GMOR(uint(ga >> 2), v); } }\n", m);
                 } else if (lazy_wide) {
                     for (int k = 0; k < nw; k++) sp(&c->body, "      if (fw != 0xFFFFFFFFu) gfast_.w[fw + %du] = %s;\n", k, R(d == RZ ? RZ : d + k));
-                    sp(&c->body, "      if (fw == 0xFFFFFFFFu && ok) GMW%d(uint(ga >> 2), uvec%d(", nw, nw);
+                    sp(&c->body, vamm ? "      if (fw == 0xFFFFFFFFu && ok) GMW%d(ga >> 2, uvec%d(" : "      if (fw == 0xFFFFFFFFu && ok) GMW%d(uint(ga >> 2), uvec%d(", nw, nw);
                     for (int k = 0; k < nw; k++) sp(&c->body, "%s%s", k ? ", " : "", R(d == RZ ? RZ : d + k));
                     sp(&c->body, "));\n");
                 } else {
                     for (int k = 0; k < nw; k++)
-                        sp(&c->body, "      if (fw != 0xFFFFFFFFu) gfast_.w[fw + %du] = %s; else if (ok) GMW(uint(ga >> 2) + %du, %s);\n", k,
-                           R(d == RZ ? RZ : d + k), k, R(d == RZ ? RZ : d + k));
+                        sp(&c->body,
+                           vamm ? "      if (fw != 0xFFFFFFFFu) gfast_.w[fw + %du] = %s; else if (ok) GMW((ga >> 2) + ulong(%du), %s);\n"
+                                : "      if (fw != 0xFFFFFFFFu) gfast_.w[fw + %du] = %s; else if (ok) GMW(uint(ga >> 2) + %du, %s);\n",
+                           k, R(d == RZ ? RZ : d + k), k, R(d == RZ ? RZ : d + k));
                 }
             }
         } else if (c->glsl) {  // 32-bit words (GMR / GMW / GMAND / GMOR: the prelude); sub-word accesses within the containing word
@@ -1569,11 +1736,16 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                 "uint(sx8(GMR(uint(ga >> 2)) >> (uint(ga & 3ul) * 8u)))",
                 "(GMR(uint(ga >> 2)) >> (uint(ga & 2ul) * 8u)) & 0xFFFFu",
                 "uint(sx16(GMR(uint(ga >> 2)) >> (uint(ga & 2ul) * 8u)))"};
+            static const char *const gl_small_64[] = {
+                "(GMR(ga >> 2) >> (uint(ga & 3ul) * 8u)) & 0xFFu",
+                "uint(sx8(GMR(ga >> 2) >> (uint(ga & 3ul) * 8u)))",
+                "(GMR(ga >> 2) >> (uint(ga & 2ul) * 8u)) & 0xFFFFu",
+                "uint(sx16(GMR(ga >> 2) >> (uint(ga & 2ul) * 8u)))"};
             if (!store) {
                 if (size < 4) {
-                    if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, gl_small[size], d); }
+                    if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, (vamm ? gl_small_64 : gl_small)[size], d); }
                 } else if (lazy_wide) {  // (one bounds check and address for the whole aligned access)
-                    sp(&c->body, "      { uvec%d t = ok ? GMR%d(uint(ga >> 2)) : uvec%d(0u);\n", nw, nw, nw);
+                    sp(&c->body, vamm ? "      { uvec%d t = ok ? GMR%d(ga >> 2) : uvec%d(0u);\n" : "      { uvec%d t = ok ? GMR%d(uint(ga >> 2)) : uvec%d(0u);\n", nw, nw, nw);
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "        r%d = t[%d];\n", d + k, k); }
                     sp(&c->body, "      }\n");
@@ -1581,23 +1753,32 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) {
                             c->reg_used[d + k] = 1;
-                            sp(&c->body, "      if (ok) r%d = GMR(uint(ga >> 2) + %du); else r%d = 0u;\n", d + k, k, d + k);
+                            sp(&c->body,
+                               vamm ? "      if (ok) r%d = GMR((ga >> 2) + ulong(%du)); else r%d = 0u;\n"
+                                    : "      if (ok) r%d = GMR(uint(ga >> 2) + %du); else r%d = 0u;\n",
+                               d + k, k, d + k);
                         }
                 }
             } else {
                 c->uses_gmem_store = true;
                 c->info->uses_gmem_store = true;  // (the draw marks the pages it stores to: vertex cache copies go stale)
                 if (size < 4)
-                    sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = uint(ga & %s) * 8u; GMAND(wi, ~(0x%xu << sh)); "
-                       "GMOR(wi, (%s & 0x%xu) << sh); }\n", size < 2 ? "3ul" : "2ul", size < 2 ? 0xFFu : 0xFFFFu, R(d),
-                       size < 2 ? 0xFFu : 0xFFFFu);
+                    sp(&c->body,
+                       vamm ? "      if (ok) { ulong wi = ga >> 2; uint sh = uint(ga & %s) * 8u; GMAND(wi, ~(0x%xu << sh)); "
+                              "GMOR(wi, (%s & 0x%xu) << sh); }\n"
+                            : "      if (ok) { uint wi = uint(ga >> 2); uint sh = uint(ga & %s) * 8u; GMAND(wi, ~(0x%xu << sh)); "
+                              "GMOR(wi, (%s & 0x%xu) << sh); }\n",
+                       size < 2 ? "3ul" : "2ul", size < 2 ? 0xFFu : 0xFFFFu, R(d), size < 2 ? 0xFFu : 0xFFFFu);
                 else if (lazy_wide) {
-                    sp(&c->body, "      if (ok) GMW%d(uint(ga >> 2), uvec%d(", nw, nw);
+                    sp(&c->body, vamm ? "      if (ok) GMW%d(ga >> 2, uvec%d(" : "      if (ok) GMW%d(uint(ga >> 2), uvec%d(", nw, nw);
                     for (int k = 0; k < nw; k++) sp(&c->body, "%s%s", k ? ", " : "", R(d == RZ ? RZ : d + k));
                     sp(&c->body, "));\n");
                 } else
                     for (int k = 0; k < nw; k++)
-                        sp(&c->body, "      if (ok) GMW(uint(ga >> 2) + %du, %s);\n", k, R(d == RZ ? RZ : d + k));
+                        sp(&c->body,
+                           vamm ? "      if (ok) GMW((ga >> 2) + ulong(%du), %s);\n"
+                                : "      if (ok) GMW(uint(ga >> 2) + %du, %s);\n",
+                           k, R(d == RZ ? RZ : d + k));
             }
         } else if (!store) {
             if (size < 4) {
@@ -1670,6 +1851,101 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             }
         }
         sp(&c->body, "    }\n");
+    } else if (OPM(0xef48000000000000ull, 0xfff8000000000000ull) || OPM(0xef58000000000000ull, 0xfff8000000000000ull)) {  // LDS / STS
+        bool store = bits(w, 52, 1);
+        int size = (int)bits(w, 48, 3);
+        int32_t off = (int32_t)sbits(w, 20, 24);
+        int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
+        if (c->stage != STAGE_COMPUTE) {
+            if (!store) {
+                for (int k = 0; k < nw; k++)
+                    if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "    r%d = 0u;\n", d + k); }
+            }
+        } else {
+            c->uses_shared = true;
+            char addr[128];
+            if (a == RZ) sprintf(addr, "%du", (uint32_t)off);
+            else sprintf(addr, "(%s + %du)", R(a), (uint32_t)off);
+            sp(&c->body, "    { uint sa = %s;\n", addr);
+            if (!store) {
+                if (size < 4) {
+                    static const char *const ext[] = {"(v >> sh) & 0xFFu", "uint(int(char((v >> sh) & 0xFFu)))",
+                                                      "(v >> sh) & 0xFFFFu", "uint(int(short((v >> sh) & 0xFFFFu)))"};
+                    if (d != RZ) {
+                        c->reg_used[d] = 1;
+                        sp(&c->body, "      uint v = smem[(sa >> 2) & %du]; uint sh = (sa & 3u) * 8u; r%d = %s;\n",
+                           SMEM_WORDS - 1, d, ext[size]);
+                    }
+                } else {
+                    for (int k = 0; k < nw; k++)
+                        if (d != RZ && d + k < RZ) {
+                            c->reg_used[d + k] = 1;
+                            sp(&c->body, "      r%d = smem[((sa >> 2) + %du) & %du];\n", d + k, k, SMEM_WORDS - 1);
+                        }
+                }
+            } else {
+                if (size < 4) {
+                    uint32_t m = size < 2 ? 0xFFu : 0xFFFFu;
+                    const char *rv = R(d);
+                    if (c->glsl)
+                        sp(&c->body, "      uint sh = (sa & 3u) * 8u; uint i = (sa >> 2) & %du; "
+                                     "atomicAnd(smem[i], ~(0x%xu << sh)); atomicOr(smem[i], (%s & 0x%xu) << sh);\n",
+                           SMEM_WORDS - 1, m, rv, m);
+                    else
+                        sp(&c->body, "      uint sh = (sa & 3u) * 8u; uint i = (sa >> 2) & %du; "
+                                     "smem[i] = (smem[i] & ~(0x%xu << sh)) | ((%s & 0x%xu) << sh);\n",
+                           SMEM_WORDS - 1, m, rv, m);
+                } else {
+                    for (int k = 0; k < nw; k++) {
+                        int src_r = (d == RZ || d + k >= RZ) ? RZ : d + k;
+                        sp(&c->body, "      smem[((sa >> 2) + %du) & %du] = %s;\n", k, SMEM_WORDS - 1, R(src_r));
+                    }
+                }
+            }
+            sp(&c->body, "    }\n");
+        }
+    } else if (OPM(0xec00000000000000ull, 0xfff8000000000000ull)) {  // ATOMS.ADD (U32)
+        if (c->stage != STAGE_COMPUTE) {
+            if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "    r%d = 0u;\n", d); }
+        } else {
+            c->uses_shared = true;
+            int b = (int)bits(w, 20, 8);
+            int32_t off = (int32_t)(sbits(w, 30, 20) * 4);
+            char addr[128];
+            if (a == RZ) sprintf(addr, "%du", (uint32_t)off);
+            else sprintf(addr, "(%s + %du)", R(a), (uint32_t)off);
+            if (c->glsl) {
+                sp(&c->body, "    { uint prev = atomicAdd(smem[(%s >> 2) & %du], %s);\n", addr, SMEM_WORDS - 1, R(b));
+            } else {
+                sp(&c->body, "    { uint prev = atomic_fetch_add_explicit((threadgroup atomic_uint *)&smem[(%s >> 2) & %du], %s, memory_order_relaxed);\n",
+                   addr, SMEM_WORDS - 1, R(b));
+            }
+            if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = prev;\n", d); }
+            sp(&c->body, "    }\n");
+        }
+    } else if (OPM(0xeb20000000000000ull, 0xfff8000000000000ull)) {  // SUST.P
+        int dim = (int)bits(w, 33, 3);
+        int r_surf = (int)bits(w, 39, 8);
+        uint32_t mask = (uint32_t)bits(w, 20, 4);
+        if (!c->glsl || c->stage != STAGE_COMPUTE || dim != 3) {
+            fail(c, "sust dim %d", dim);
+        } else if (c->info->img_mask) {
+            const char *rs = R(r_surf);
+            const char *cx = R(a), *cy = (a + 1 < RZ) ? R(a + 1) : "0u";
+            const char *v0 = (mask & 1) && d < RZ ? F(R(d)) : "0.0f";
+            const char *v1 = (mask & 2) && d + 1 < RZ ? F(R(d + 1)) : "0.0f";
+            const char *v2 = (mask & 4) && d + 2 < RZ ? F(R(d + 2)) : "0.0f";
+            const char *v3 = (mask & 8) && d + 3 < RZ ? F(R(d + 3)) : "0.0f";
+            sp(&c->body, "    { uint si_ = %s; ivec2 sc_ = ivec2(int(%s), int(%s)); vec4 sv_ = vec4(%s, %s, %s, %s);\n",
+               rs, cx, cy, v0, v1, v2, v3);
+            bool first = true;
+            for (int i = 0; i < 8; i++) {
+                if (!(c->info->img_mask & (1u << i))) continue;
+                sp(&c->body, "      %sif (si_ == 0x%08xu) imageStore(img%d, sc_, sv_);\n", first ? "" : "else ", 0x80000000u | (uint32_t)i, i);
+                first = false;
+            }
+            sp(&c->body, "    }\n");
+        }
     } else if (OPM(0xef10000000000000ull, 0xfff8000000000000ull)) {  // SHFL
         int mode = (int)bits(w, 30, 2);
         char bb[32];
@@ -1691,6 +1967,27 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             set_reg(c, d, t);
         }
         if (pd != PT) { c->pred_used[pd] = 1; sp(&c->body, "    p%d = true;\n", pd); }
+    } else if (OPM(0x50d8000000000000ull, 0xfffc000000000000ull)) {  // VOTE
+        int mode = (int)bits(w, 48, 2);
+        int pd = (int)bits(w, 45, 3);
+        const char *cond = P((int)bits(w, 39, 3), bits(w, 42, 1));
+        if (!c->glsl) {
+            fail(c, "vote");
+        } else {
+            sp(&c->body, "    { bool vc = %s;\n", cond);
+            if (d != RZ) {
+                if (c->stage == STAGE_VERTEX) set_reg(c, d, "(vc ? 1u : 0u)");
+                else { c->reg_used[d] = 1; sp(&c->body, "      r%d = subgroupBallot(vc).x;\n", d); }
+            }
+            if (pd != PT) {
+                c->pred_used[pd] = 1;
+                if (c->stage == STAGE_VERTEX) sp(&c->body, "      p%d = vc;\n", pd);
+                else if (mode == 0) sp(&c->body, "      p%d = subgroupAll(vc);\n", pd);
+                else if (mode == 1) sp(&c->body, "      p%d = subgroupAny(vc);\n", pd);
+                else sp(&c->body, "      p%d = subgroupAllEqual(vc);\n", pd);
+            }
+            sp(&c->body, "    }\n");
+        }
     } else if (OPM(0x38f0000000000000ull, 0xfef8000000000000ull) || OPM(0x5cf0000000000000ull, 0xfff8000000000000ull) ||
                OPM(0x4cf0000000000000ull, 0xfff8000000000000ull)) {  // R2P
         if (bits(w, 40, 1)) { fail(c, "r2p cc"); }
@@ -1855,6 +2152,8 @@ static const char glsl_prelude[] =
     "#version 460\n"
     "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
     "#extension GL_KHR_shader_subgroup_basic : require\n"
+    "#extension GL_KHR_shader_subgroup_vote : require\n"
+    "#extension GL_KHR_shader_subgroup_ballot : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
     "#extension GL_EXT_texture_shadow_lod : require\n"
@@ -1991,7 +2290,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     } else if (info->uses_gmem) {  // chunks imported lazily: a table of device addresses, buffer references (shader.h)
         int ws = (int)maxwell_gmem_chunk_shift - 2, cs = GMEM_CHUNK_SET(stage);
         bool direct = stage != STAGE_COMPUTE;  // (compute: its storage buffers are in gfast_ already)
-        sp(&s, "layout(std140, set = %d, binding = %d) uniform GChunks { uvec4 gchunk[%d]; };\n", cs, GMEM_CHUNK_BINDING, GMEM_CHUNKS_MAX);
+        bool vamm = maxwell_gmem_vamm;
+        if (vamm)
+            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GChunks { uvec4 gchunk[%d]; };\n", cs,
+               GMEM_CHUNK_BINDING, GMEM_VAMM_TOTAL);
+        else
+            sp(&s, "layout(std140, set = %d, binding = %d) uniform GChunks { uvec4 gchunk[%d]; };\n", cs, GMEM_CHUNK_BINDING, GMEM_CHUNKS_MAX);
         sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GW { uint w[]; };\n", c->uses_gmem_store ? "" : "readonly ");
         // Misses are counted with atomics on GMiss: a side effect, which in a fragment shader turns early depth / stencil
         // tests off - every overdrawn fragment ran in full (UHD 770 main pass 13.3 ms vs 8.4). So a fragment shader
@@ -2003,64 +2307,107 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // early tests (as before; to find a chunk only such a shader reaches).
         bool count = stage != STAGE_FRAGMENT || maxwell_gmem_fs_miss || c->uses_gmem_store || glsl_early_tests(c);
         if (count) {
+            int mn = vamm ? GMEM_VAMM_BUCKETS : GMEM_CHUNKS_MAX;
             sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint n[%d]; uint w[%d]; } gmiss_;\n", cs, GMEM_MISS_BINDING,
-               GMEM_CHUNKS_MAX, GMEM_CHUNKS_MAX);
+               mn, mn);
             sp(&s, "void gmiss(uint c, uint i) { atomicAdd(gmiss_.n[c], 1u); atomicMin(gmiss_.w[c], i); }\n");
         } else {
             sp(&s, "void gmiss(uint c, uint i) { }\n");
         }
         // (gchunk[c]: x, y = device address, z = words; the first word's chunk holds the whole aligned access)
-        sp(&s, "#define GMC(i) ((i) >> %du)\n#define GMO(i) ((i) & 0x%xu)\n", ws, (1u << ws) - 1);
-        if (direct) {  // (gd[k]: x = the chunk's first word, y = its words (0: unused), z, w = its device address; GDir<k>: it)
+        if (!vamm) sp(&s, "#define GMC(i) ((i) >> %du)\n#define GMO(i) ((i) & 0x%xu)\n", ws, (1u << ws) - 1);
+        if (direct) {  // (gd[k]: x = first word (z = high 32 bits in VAMM), y = words (0: unused); GDir<k>: it)
             sp(&s, "layout(push_constant) uniform GDirect { uvec4 gd[%d]; };\n", GMEM_DIRECT_MAX);
             for (int k = 0; k < GMEM_DIRECT_MAX; k++)
                 sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GDir%d { uint w[]; } gdir%d_;\n", cs, GMEM_DIRECT_BINDING + k,
                    c->uses_gmem_store ? "" : "readonly ", k, k);
         }
         // Each access: the draw's storage buffer chunks first (gd, uniform: no table read, no miss path), then the table.
-        static const struct { const char *head, *act, *miss; int last; bool store; } fn[] = {
-            {"uint GMR1(uint i)", "return p.w[o];", "return 0u;", 0, false},
-            {"uvec2 GMR2(uint i)", "return uvec2(p.w[o], p.w[o + 1u]);", "return uvec2(0u);", 1, false},
-            {"uvec4 GMR4(uint i)", "return uvec4(p.w[o], p.w[o + 1u], p.w[o + 2u], p.w[o + 3u]);", "return uvec4(0u);", 3, false},
-            {"void GMW1(uint i, uint v)", "p.w[o] = v; return;", "", 0, true},
-            {"void GMW2(uint i, uvec2 v)", "p.w[o] = v.x; p.w[o + 1u] = v.y; return;", "", 1, true},
-            {"void GMW4(uint i, uvec4 v)", "p.w[o] = v.x; p.w[o + 1u] = v.y; p.w[o + 2u] = v.z; p.w[o + 3u] = v.w; return;", "", 3, true},
-            {"void GMAND1(uint i, uint v)", "atomicAnd(p.w[o], v); return;", "", 0, true},
-            {"void GMOR1(uint i, uint v)", "atomicOr(p.w[o], v); return;", "", 0, true},
+        static const struct { const char *head32, *head64, *act, *miss; int last; bool store; } fn[] = {
+            {"uint GMR1(uint i)", "uint GMR1(uint64_t i)", "return p.w[o];", "return 0u;", 0, false},
+            {"uvec2 GMR2(uint i)", "uvec2 GMR2(uint64_t i)", "return uvec2(p.w[o], p.w[o + 1u]);", "return uvec2(0u);", 1, false},
+            {"uvec4 GMR4(uint i)", "uvec4 GMR4(uint64_t i)", "return uvec4(p.w[o], p.w[o + 1u], p.w[o + 2u], p.w[o + 3u]);", "return uvec4(0u);", 3, false},
+            {"void GMW1(uint i, uint v)", "void GMW1(uint64_t i, uint v)", "p.w[o] = v; return;", "", 0, true},
+            {"void GMW2(uint i, uvec2 v)", "void GMW2(uint64_t i, uvec2 v)", "p.w[o] = v.x; p.w[o + 1u] = v.y; return;", "", 1, true},
+            {"void GMW4(uint i, uvec4 v)", "void GMW4(uint64_t i, uvec4 v)", "p.w[o] = v.x; p.w[o + 1u] = v.y; p.w[o + 2u] = v.z; p.w[o + 3u] = v.w; return;", "", 3, true},
+            {"void GMAND1(uint i, uint v)", "void GMAND1(uint64_t i, uint v)", "atomicAnd(p.w[o], v); return;", "", 0, true},
+            {"void GMOR1(uint i, uint v)", "void GMOR1(uint64_t i, uint v)", "atomicOr(p.w[o], v); return;", "", 0, true},
         };
         for (int f = 0; f < (int)(sizeof fn / sizeof fn[0]); f++) {
             if (fn[f].store && !c->uses_gmem_store) continue;
-            sp(&s, "%s { uint o;", fn[f].head);
-            if (direct)  // (whole chunks: an aligned access in one never leaves it; the storage buffer, not the address)
-                for (int k = 0; k < GMEM_DIRECT_MAX; k++) {
-                    char act[192], *d = act;
-                    for (const char *a = fn[f].act; *a && d < act + sizeof act - 8; a++) {
-                        if (a[0] == 'p' && a[1] == '.') d += snprintf(d, 8, "gdir%d_", k);
-                        else *d++ = *a;
+            if (!vamm) {
+                sp(&s, "%s { uint o;", fn[f].head32);
+                if (direct)  // (whole chunks: an aligned access in one never leaves it; the storage buffer, not the address)
+                    for (int k = 0; k < GMEM_DIRECT_MAX; k++) {
+                        char act[192], *d = act;
+                        for (const char *a = fn[f].act; *a && d < act + sizeof act - 8; a++) {
+                            if (a[0] == 'p' && a[1] == '.') d += snprintf(d, 8, "gdir%d_", k);
+                            else *d++ = *a;
+                        }
+                        *d = 0;
+                        sp(&s, " o = i - gd[%d].x; if (o < gd[%d].y) { %s }", k, k, act);
                     }
-                    *d = 0;
-                    sp(&s, " o = i - gd[%d].x; if (o < gd[%d].y) { %s }", k, k, act);
-                }
-            char lim[16];
-            if (fn[f].last) snprintf(lim, sizeof lim, "o + %du", fn[f].last); else snprintf(lim, sizeof lim, "o");
-            sp(&s, " uint c = GMC(i); o = GMO(i); uvec4 e = gchunk[c]; if (%s < e.z) { GW p = GW((uint64_t(e.y) << 32) | uint64_t(e.x)); %s } "
-                       "gmiss(c, i); %s }\n", lim, fn[f].act, fn[f].miss);
+                char lim[16];
+                if (fn[f].last) snprintf(lim, sizeof lim, "o + %du", fn[f].last); else snprintf(lim, sizeof lim, "o");
+                sp(&s, " uint c = GMC(i); o = GMO(i); uvec4 e = gchunk[c]; if (%s < e.z) { GW p = GW((uint64_t(e.y) << 32) | uint64_t(e.x)); %s } "
+                           "gmiss(c, i); %s }\n", lim, fn[f].act, fn[f].miss);
+            } else {
+                sp(&s, "%s {", fn[f].head64);
+                if (direct)
+                    for (int k = 0; k < GMEM_DIRECT_MAX; k++) {
+                        char act[192], *d = act;
+                        for (const char *a = fn[f].act; *a && d < act + sizeof act - 8; a++) {
+                            if (a[0] == 'p' && a[1] == '.') d += snprintf(d, 8, "gdir%d_", k);
+                            else *d++ = *a;
+                        }
+                        *d = 0;
+                        sp(&s, " { uint64_t df = i - ((uint64_t(gd[%d].z) << 32) | uint64_t(gd[%d].x)); "
+                           "if (df + %dul < uint64_t(gd[%d].y)) { uint o = uint(df); %s } }",
+                           k, k, fn[f].last, k, act);
+                    }
+                char lim[16];
+                if (fn[f].last) snprintf(lim, sizeof lim, "o + %du", fn[f].last); else snprintf(lim, sizeof lim, "o");
+                sp(&s, " uint c = uint(i >> %du); uint o = uint(i) & 0x%xu; uvec4 e = gchunk[c]; "
+                       "for (uint st_ = 0u; st_ < 16u; st_++) { uint sw = e.z & 0x3FFFFFu; uint ew = e.w & 0x7FFFFFu; "
+                       "if (o >= sw && %s < ew) { GW p = GW((uint64_t(e.y) << 32) | uint64_t(e.x)); o -= sw; %s } "
+                       "if ((e.w & 0x80000000u) == 0u) break; e = gchunk[%du + ((e.z >> 22) & 0xFFu)]; } "
+                       "gmiss(c, o); %s }\n",
+                   ws, (1u << ws) - 1, lim, fn[f].act, GMEM_VAMM_BUCKETS, fn[f].miss);
+            }
         }
         sp(&s, "#define GMR(i) GMR1(i)\n");
         if (c->uses_gmem_store) sp(&s, "#define GMW(i, v) GMW1(i, v)\n#define GMAND(i, m) GMAND1(i, m)\n#define GMOR(i, m) GMOR1(i, m)\n");
     }
-    if (info->uses_gmem_map) {  // (compute) the dispatch's storage buffers, device-local: gmap[i] = heap offset, size, word
-        sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
-        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
-           c->uses_gmem_store ? "" : "readonly ");
-        sp(&s, "uint gfind(uint g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uint o = g - gmap[i].x; "
-               "if (g >= gmap[i].x && o < gmap[i].y) return gmap[i].z + (o >> 2); } return 0xFFFFFFFFu; }\n", GMAP_MAX);
-        if (c->uses_gmem_store)  // (the stores' lookup: a store inside entry i's bound bytes - gmap[i].w, exec.c gmap_build -
-                                 //  writes the dispatch's stamp to GFast word GFAST_FLAG_WORD + i; the padding doesn't count)
-            sp(&s, "uint gfindw(uint g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uint o = g - gmap[i].x; "
-                   "if (g >= gmap[i].x && o < gmap[i].y) { if (o >= (gmap[i].w & 0xFFu) && (o >> 2) < (gmap[i].w >> 8)) "
-                   "gfast_.w[%uu + i] = gmap[%d].y; return gmap[i].z + (o >> 2); } } "
-                   "return 0xFFFFFFFFu; }\n", GMAP_MAX, GFAST_FLAG_WORD, GMAP_MAX);
+    if (info->uses_gmem_map) {  // (compute) the dispatch's storage buffers, device-local: gmap[i] = offset, size, word
+        bool vamm = maxwell_gmem_vamm;
+        if (!vamm) {
+            sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
+            sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
+               c->uses_gmem_store ? "" : "readonly ");
+            sp(&s, "uint gfind(uint g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uint o = g - gmap[i].x; "
+                   "if (g >= gmap[i].x && o < gmap[i].y) return gmap[i].z + (o >> 2); } return 0xFFFFFFFFu; }\n", GMAP_MAX);
+            if (c->uses_gmem_store)  // (the stores' lookup: a store inside entry i's bound bytes - gmap[i].w, exec.c gmap_build -
+                                     //  writes the dispatch's stamp to GFast word GFAST_FLAG_WORD + i; the padding doesn't count)
+                sp(&s, "uint gfindw(uint g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uint o = g - gmap[i].x; "
+                       "if (g >= gmap[i].x && o < gmap[i].y) { if (o >= (gmap[i].w & 0xFFu) && (o >> 2) < (gmap[i].w >> 8)) "
+                       "gfast_.w[%uu + i] = gmap[%d].y; return gmap[i].z + (o >> 2); } } "
+                       "return 0xFFFFFFFFu; }\n", GMAP_MAX, GFAST_FLAG_WORD, GMAP_MAX);
+        } else {
+            sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX * 2 + 1);
+            sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
+               c->uses_gmem_store ? "" : "readonly ");
+            sp(&s, "uint gfind(uint64_t g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { "
+                   "uint64_t b = (uint64_t(gmap[%du + i].x) << 32) | uint64_t(gmap[i].x); uint64_t o = g - b; "
+                   "if (g >= b && o < uint64_t(gmap[i].y)) return gmap[i].z + uint(o >> 2); } return 0xFFFFFFFFu; }\n",
+               GMAP_MAX, GMAP_MAX + 1);
+            if (c->uses_gmem_store)
+                sp(&s, "uint gfindw(uint64_t g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { "
+                       "uint64_t b = (uint64_t(gmap[%du + i].x) << 32) | uint64_t(gmap[i].x); uint64_t o = g - b; "
+                       "if (g >= b && o < uint64_t(gmap[i].y)) { uint ob = uint(o); "
+                       "if (ob >= (gmap[i].w & 0xFFu) && (ob >> 2) < (gmap[i].w >> 8)) gfast_.w[%uu + i] = gmap[%d].y; "
+                       "return gmap[i].z + (ob >> 2); } } return 0xFFFFFFFFu; }\n",
+                   GMAP_MAX, GMAP_MAX + 1, GFAST_FLAG_WORD, GMAP_MAX);
+        }
     }
     if (c->uses_rscale && stage != STAGE_VERTEX) {
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
@@ -2111,6 +2458,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (glsl_early_tests(c)) sp(&s, "layout(early_fragment_tests) in;\n");
     } else {
         sp(&s, "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n");
+        if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
+        for (int i = 0; i < 8; i++)
+            if (info->img_mask & (1u << i))
+                sp(&s, "layout(set = 0, binding = %d) uniform writeonly image2D img%d;\n", 64 + i, i);
     }
     sp(&s, "void main() {\n");
     if (stage == STAGE_VERTEX) {
@@ -2282,6 +2633,13 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         if ((w & 0xfff8000000000000ull) == 0xf0f8000000000000ull || (w & 0xfff0000000000000ull) == 0xe340000000000000ull ||
             (w & 0xfff0000000000000ull) == 0xe350000000000000ull)
             any_branch = true;
+        if (c->glsl && stage == STAGE_COMPUTE &&
+            ((w & 0xf000000000000000ull) == 0x4000000000000000ull ||
+             ((w & 0xf800000000000000ull) == 0x5000000000000000ull && ((w >> 56) & 7) != 0)) &&
+            bits(w, 34, 5) == 2) {
+            uint64_t co = bits(w, 20, 14) * 4;
+            if (co >= 0x120 && co < 0x160) info->img_mask |= (uint8_t)(1u << ((co - 0x120) >> 3));
+        }
         (void)is_branch_target_op;
     }
     // translate
@@ -2420,6 +2778,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         if (c->pred_used[i]) sp(&s, "  bool p%d = false;\n", i);
     if (c->uses_cc) sp(&s, "  uint cc = 0; bool ccz = false, ccs = false;\n");
     if (c->uses_local) sp(&s, "  uint lmem[%d] = {};\n", LMEM_WORDS);
+    if (c->uses_shared && stage == STAGE_COMPUTE) sp(&s, "  threadgroup uint smem[%d] = {};\n", SMEM_WORDS);
     if (dbg) sp(&s, maxwell_dbg_pc == 0xffffffffu ? "  float dbgv = 1.0f;\n" : "  float dbgv = -1.0f;\n");
     if (any_branch) {
         sp(&s, "  uint pc = 8u; uint ssy[16]; uint ssy_n = 0; uint pbk[16]; uint pbk_n = 0; uint pcnt[16]; uint pcnt_n = 0;\n");

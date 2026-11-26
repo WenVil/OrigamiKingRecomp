@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <stdatomic.h>
 
+#include "game_addresses.h"
 #include "gamelib.h"
 #include "hle.h"
 
@@ -150,6 +151,21 @@ GuestFn dispatch_lookup(uint64_t addr) {
 #define DCACHE 4096
 static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
 
+// AngelScript CallSystemFunctionNative thunks end with `br x30` instead of `ret`, so the recompiled thunk tail-calls
+// rt_dispatch(c) with c->pc == c->x[30] == return site inside main; returning a no-op resumes right after the `bl`.
+static void br_x30_ret_noop(Cpu *c) { (void)c; }
+
+static bool is_br_x30_return_site(uint64_t pc, int *idx_out) {
+    if (game_is_zelda()) return false;
+    static const uint64_t sites[] = {
+        0x700009db4cull, 0x700009db8cull, 0x700009dbb0ull,
+        0x700009dbd8ull, 0x700009dc00ull, 0x700009dc2cull,
+    };
+    for (int i = 0; i < (int)(sizeof sites / sizeof *sites); i++)
+        if (sites[i] == pc) { *idx_out = i; return true; }
+    return false;
+}
+
 __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
@@ -164,6 +180,14 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) return overrides[i].fn;
     GuestFn f = dispatch_lookup(pc);
+    int br_idx = -1;
+    if (!f && pc == c->x[30] && is_br_x30_return_site(pc, &br_idx)) {
+        static _Atomic uint32_t logged_mask;
+        uint32_t bit = 1u << br_idx;
+        if (!(atomic_fetch_or(&logged_mask, bit) & bit))
+            LOG("[dispatch] AngelScript br x30 return site %llx cached\n", (unsigned long long)pc);
+        f = br_x30_ret_noop;
+    }
     if (!f) {
         uint64_t off;
         const char *s = loader_symbol_at(c->x[30], &off);

@@ -76,6 +76,7 @@ typedef struct {
                             // (c0 0x110 + 16 * i vertex, 0x510 + 16 * i fragment): the slots it actually uses
     bool uses_rscale;       // reads the resolution-scale table (fragment/compute buffer 18): float4 [0] = render
                             // target scale, [1 + i] = allocation scale of texture i
+    uint8_t img_mask;       // (GLSL compute) storage image slots 0..7 written by SUST (binding 64 + i)
     uint32_t local_mem;     // bytes of local memory
     uint32_t num_insts;
     char error[256];        // set when translation fails
@@ -111,6 +112,10 @@ extern uint64_t maxwell_gmem_base, maxwell_gmem_size;
 // 0: one buffer.
 extern uint32_t maxwell_gmem_chunk_shift;
 extern bool maxwell_gmem_lazy;
+extern bool maxwell_gmem_vamm;
+#define GMEM_VAMM_BUCKETS 8192  // 128 GiB ALIAS_SIZE in 16 MiB buckets (shift 24)
+#define GMEM_VAMM_EXTRA 256     // overflow entries for disjoint committed spans inside one bucket
+#define GMEM_VAMM_TOTAL (GMEM_VAMM_BUCKETS + GMEM_VAMM_EXTRA)
 // Lazy mode, fragment: a shader without discard / depth output / stores declares early fragment tests (its GMiss
 // atomics would turn them off); one with discard / depth output (no stores) counts no misses - the
 // runtime imports the bound storage buffers' chunks before the draw. true (LARECOMP_VK_GMEM_FS_MISS=1): every shader

@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <SDL3/SDL.h>
+#include <libavcodec/avcodec.h>
 
 #include "../hle.h"
 #include "../nvn/renderer.h"
@@ -1406,5 +1407,139 @@ SERVICE("audout:u", audout_u) {
         break;
     }
     default: LOG("[audout] cmd %u (ok)\n", req->cmd);
+    }
+}
+
+// ------------------------------------------------------------------ hwopus (HardwareOpusDecoder)
+typedef struct {
+    AVCodecContext *dec;
+    AVPacket *pkt;
+    AVFrame *frame;
+    uint32_t rate, chans;
+} HwOpus;
+
+static void hwopus_close(Service *s) {
+    HwOpus *h = s->state;
+    if (!h) return;
+    if (h->pkt) av_packet_free(&h->pkt);
+    if (h->frame) av_frame_free(&h->frame);
+    if (h->dec) avcodec_free_context(&h->dec);
+    free(h);
+}
+
+static HwOpus *hwopus_open(uint32_t rate, uint32_t chans) {
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_OPUS);
+    if (!codec) { LOG("[hwopus] AV_CODEC_ID_OPUS decoder missing\n"); return NULL; }
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) return NULL;
+    ctx->sample_rate = rate ? (int)rate : 48000;
+    int ch = (chans == 1 || chans == 2) ? (int)chans : 2;
+    av_channel_layout_default(&ctx->ch_layout, ch);
+    ctx->extradata_size = 19;
+    ctx->extradata = av_mallocz(19 + AV_INPUT_BUFFER_PADDING_SIZE);
+    memcpy(ctx->extradata, "OpusHead", 8);
+    ctx->extradata[8] = 1;  // version
+    ctx->extradata[9] = (uint8_t)ch;
+    *(uint32_t *)(ctx->extradata + 12) = (uint32_t)ctx->sample_rate;
+    if (avcodec_open2(ctx, codec, NULL) < 0) {
+        LOG("[hwopus] avcodec_open2 failed (%u Hz, %d ch)\n", ctx->sample_rate, ch);
+        avcodec_free_context(&ctx);
+        return NULL;
+    }
+    HwOpus *h = calloc(1, sizeof *h);
+    h->dec = ctx;
+    h->pkt = av_packet_alloc();
+    h->frame = av_frame_alloc();
+    h->rate = (uint32_t)ctx->sample_rate;
+    h->chans = (uint32_t)ch;
+    return h;
+}
+
+static void hwopus_decoder(Service *s, IpcReq *req, IpcResp *resp) {
+    HwOpus *h = s->state;
+    switch (req->cmd) {
+    case 0: case 4: case 5: case 6: case 7: {  // DecodeInterleaved*
+        IpcBuf *ib = in_buf(req, 0), *ob = out_buf(req, 0);
+        uint32_t consumed = 0, nsamples = 0;
+        if (h && ib && ob && ib->size >= 8) {
+            const uint8_t *p = (const uint8_t *)(uintptr_t)ib->addr;
+            uint32_t pkt_sz = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+            if (pkt_sz > 0 && 8ull + pkt_sz <= ib->size) {
+                if ((req->cmd == 6 || req->cmd == 7) && req->data_size >= 1 && IN(uint8_t, 0) != 0)
+                    avcodec_flush_buffers(h->dec);
+                av_packet_unref(h->pkt);
+                if (av_new_packet(h->pkt, (int)pkt_sz) == 0) {
+                    memcpy(h->pkt->data, p + 8, pkt_sz);
+                    if (avcodec_send_packet(h->dec, h->pkt) == 0 && avcodec_receive_frame(h->dec, h->frame) == 0) {
+                        int ch = (int)h->chans;
+                        int n = h->frame->nb_samples;
+                        int max_n = (int)(ob->size / ((size_t)ch * sizeof(int16_t)));
+                        if (n > max_n) n = max_n;
+                        int16_t *out = (int16_t *)(uintptr_t)ob->addr;
+                        if (h->frame->format == AV_SAMPLE_FMT_FLTP) {
+                            for (int i = 0; i < n; i++)
+                                for (int k = 0; k < ch; k++) {
+                                    float v = clampf(((const float *)h->frame->data[k])[i], -1.0f, 1.0f);
+                                    out[i * ch + k] = (int16_t)(v * 32767.0f);
+                                }
+                        } else if (h->frame->format == AV_SAMPLE_FMT_FLT) {
+                            const float *fv = (const float *)h->frame->data[0];
+                            for (int i = 0; i < n * ch; i++)
+                                out[i] = (int16_t)(clampf(fv[i], -1.0f, 1.0f) * 32767.0f);
+                        } else if (h->frame->format == AV_SAMPLE_FMT_S16) {
+                            memcpy(out, h->frame->data[0], (size_t)n * ch * sizeof(int16_t));
+                        } else if (h->frame->format == AV_SAMPLE_FMT_S16P) {
+                            for (int i = 0; i < n; i++)
+                                for (int k = 0; k < ch; k++)
+                                    out[i * ch + k] = ((const int16_t *)h->frame->data[k])[i];
+                        }
+                        nsamples = (uint32_t)n;
+                    }
+                    av_frame_unref(h->frame);
+                }
+                consumed = 8 + pkt_sz;
+            }
+        }
+        OUT(uint32_t, 0) = consumed;
+        OUT(uint32_t, 4) = nsamples;
+        OUT(uint64_t, 8) = 1000;
+        resp_size(resp, 16);
+        break;
+    }
+    default:
+        LOG("[hwopus] IHardwareOpusDecoder cmd %u (ok)\n", req->cmd);
+    }
+}
+
+SERVICE("hwopus", hwopus_srv) {
+    (void)s;
+    switch (req->cmd) {
+    case 0: {  // OpenHardwareOpusDecoder(sample_rate, channels, transfer_mem, work_buf_size)
+        uint32_t rate = IN(uint32_t, 0), chans = IN(uint32_t, 4);
+        HwOpus *h = hwopus_open(rate, chans);
+        LOG("[hwopus] OpenHardwareOpusDecoder(%u Hz, %u ch) -> %s\n", rate, chans, h ? "ok" : "fail");
+        Service *svc = service_new("IHardwareOpusDecoder", hwopus_decoder, h);
+        svc->on_close = hwopus_close;
+        ipc_return_object(resp, svc);
+        break;
+    }
+    case 1:  // GetWorkBufferSize(sample_rate, channels)
+        OUT(uint32_t, 0) = 0x10000;
+        resp_size(resp, 4);
+        break;
+    case 2: {  // OpenHardwareOpusDecoderForMultiStream
+        HwOpus *h = hwopus_open(48000, 2);
+        LOG("[hwopus] OpenHardwareOpusDecoderForMultiStream -> %s\n", h ? "ok" : "fail");
+        Service *svc = service_new("IHardwareOpusDecoder", hwopus_decoder, h);
+        svc->on_close = hwopus_close;
+        ipc_return_object(resp, svc);
+        break;
+    }
+    case 3:  // GetWorkBufferSizeForMultiStream
+        OUT(uint32_t, 0) = 0x20000;
+        resp_size(resp, 4);
+        break;
+    default:
+        LOG("[hwopus] cmd %u (ok)\n", req->cmd);
     }
 }

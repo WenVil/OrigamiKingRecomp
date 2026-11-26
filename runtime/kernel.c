@@ -222,6 +222,10 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 
 // ------------------------------------------------------------------ memory map
 static pthread_mutex_t g_memlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_vamm_op_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_vamm_epoch = 1;
+static bool (*g_vamm_overlap)(uint64_t addr, uint64_t size);
+static void (*g_vamm_unmap_sync)(uint64_t addr, uint64_t size);
 static uint64_t g_program_id;
 static uint64_t g_sysres_size;
 static uint64_t g_phys_mem_used;
@@ -235,6 +239,53 @@ static int nregions, regions_cap;
 static uint64_t heap_size;
 static uint64_t tls_next = TLS_BASE;
 uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_vamm_epoch(void) { return __atomic_load_n(&g_vamm_epoch, __ATOMIC_ACQUIRE); }
+
+void kernel_vamm_unmap_hook(bool (*might_overlap)(uint64_t addr, uint64_t size), void (*before_decommit)(uint64_t addr, uint64_t size)) {
+    g_vamm_overlap = might_overlap;
+    g_vamm_unmap_sync = before_decommit;
+}
+
+bool kernel_vamm_find(uint64_t addr, uint64_t *out_addr, uint64_t *out_size) {
+    pthread_mutex_lock(&g_memlock);
+    int lo = 0, hi = nregions - 1;
+    bool found = false;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint64_t r0 = regions[mid].addr, r1 = r0 + regions[mid].size;
+        if (addr < r0) hi = mid - 1;
+        else if (addr >= r1) lo = mid + 1;
+        else {
+            if (regions[mid].type == 0x7u) {
+                if (out_addr) *out_addr = r0;
+                if (out_size) *out_size = regions[mid].size;
+                found = true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_memlock);
+    return found;
+}
+
+int kernel_vamm_in_range(uint64_t lo, uint64_t hi, uint64_t *out_addrs, uint64_t *out_sizes, int max) {
+    if (hi <= lo || max <= 0) return 0;
+    pthread_mutex_lock(&g_memlock);
+    int n = 0;
+    for (int i = 0; i < nregions && n < max; i++) {
+        uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
+        if (r0 >= hi) break;
+        if (r1 <= lo || regions[i].type != 0x7u) continue;
+        uint64_t a = r0 > lo ? r0 : lo, b = r1 < hi ? r1 : hi;
+        if (b > a) {
+            out_addrs[n] = a;
+            out_sizes[n] = b - a;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_memlock);
+    return n;
+}
 
 void kernel_set_npdm_info(uint64_t program_id, uint32_t system_resource_size) {
     pthread_mutex_lock(&g_memlock);
@@ -397,6 +448,7 @@ static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
     if (addr < lo || addr >= hi || size > hi - addr) return R_INVALID_MEM_RANGE;
     uint32_t rtype = is_alias ? 0x7u : 0x5u;
     uint64_t end = addr + size;
+    pthread_mutex_lock(&g_vamm_op_lock);
     pthread_mutex_lock(&g_memlock);
     // Horizon maps physical pages into unmapped gaps of [addr, end) while preserving already-mapped pages of the same type.
     uint64_t new_bytes = 0, cur = addr;
@@ -406,6 +458,7 @@ static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
         if (r0 >= end) break;
         if (regions[i].type != rtype) {
             pthread_mutex_unlock(&g_memlock);
+            pthread_mutex_unlock(&g_vamm_op_lock);
             return R_INVALID_MEM_RANGE;
         }
         if (cur < r0) new_bytes += r0 - cur;
@@ -414,10 +467,12 @@ static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
     if (cur < end) new_bytes += end - cur;
     if (!new_bytes) {
         pthread_mutex_unlock(&g_memlock);
+        pthread_mutex_unlock(&g_vamm_op_lock);
         return R_OK;
     }
     if (heap_size + g_phys_mem_used + 0x4000000ull + new_bytes > APP_PHYS_MEM_MAX) {
         pthread_mutex_unlock(&g_memlock);
+        pthread_mutex_unlock(&g_vamm_op_lock);
         LOG("[vamm] out of physical memory: map %llx+%llx new=%llx (used=%llu MiB)\n",
             (unsigned long long)addr, (unsigned long long)size, (unsigned long long)new_bytes,
             (unsigned long long)(g_phys_mem_used >> 20));
@@ -447,6 +502,7 @@ static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
             cur = gap_end;
         }
     }
+    if (is_alias) __atomic_fetch_add(&g_vamm_epoch, 1, __ATOMIC_RELEASE);
     g_vamm_map_ops++;
     if (g_phys_mem_used > g_phys_mem_peak) g_phys_mem_peak = g_phys_mem_used;
     if (g_vamm_map_ops <= 12 || new_bytes >= (1ull << 20) || (g_vamm_map_ops & (g_vamm_map_ops - 1)) == 0) {
@@ -458,6 +514,7 @@ static uint32_t svc_map_physical(uint64_t addr, uint64_t size, bool is_alias) {
             (unsigned long long)(g_phys_mem_used >> 12));
     }
     pthread_mutex_unlock(&g_memlock);
+    pthread_mutex_unlock(&g_vamm_op_lock);
     return R_OK;
 }
 
@@ -469,20 +526,26 @@ static uint32_t svc_unmap_physical(uint64_t addr, uint64_t size, bool is_alias) 
     if (addr < lo || addr >= hi || size > hi - addr) return R_INVALID_MEM_RANGE;
     uint32_t rtype = is_alias ? 0x7u : 0x5u;
     uint64_t end = addr + size;
+    pthread_mutex_lock(&g_vamm_op_lock);
     pthread_mutex_lock(&g_memlock);
     for (int i = 0; i < nregions; i++) {
         uint64_t r0 = regions[i].addr, r1 = r0 + regions[i].size;
         if (r0 >= end) break;
         if (r1 > addr && regions[i].type != rtype) {
             pthread_mutex_unlock(&g_memlock);
+            pthread_mutex_unlock(&g_vamm_op_lock);
             return R_INVALID_MEM_RANGE;
         }
     }
     uint64_t removed = region_remove_range_locked(addr, size, rtype, false);
     if (removed <= g_phys_mem_used) g_phys_mem_used -= removed;
     else g_phys_mem_used = 0;
-    if (removed) plat_decommit(addr, size);
+    if (removed && is_alias) __atomic_fetch_add(&g_vamm_epoch, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_memlock);
+    if (removed && is_alias && g_vamm_overlap && g_vamm_unmap_sync && g_vamm_overlap(addr, size))
+        g_vamm_unmap_sync(addr, size);
+    if (removed) plat_decommit(addr, size);
+    pthread_mutex_unlock(&g_vamm_op_lock);
     return R_OK;
 }
 

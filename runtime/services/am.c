@@ -37,6 +37,15 @@ static uint32_t new_event(void) {
     return r;
 }
 
+static uint32_t new_signaled_event(void) {
+    uint32_t w, r;
+    KEvent *ev = kernel_create_event_pair(&w, &r);
+    pthread_mutex_lock(&g_klock);
+    kernel_signal(ev);
+    pthread_mutex_unlock(&g_klock);
+    return r;
+}
+
 #define UNHANDLED(iface) LOG("[am] %s cmd %u (unhandled, ok)\n", iface, req->cmd)
 
 static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
@@ -73,7 +82,7 @@ static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     switch (req->cmd) {
     case 0: LOG("[am] application requested exit\n"); exit(0);
-    case 9: resp->copy_handles[resp->ncopy++] = new_event(); break;
+    case 9: resp->copy_handles[resp->ncopy++] = new_signaled_event(); break;  // GetLibraryAppletLaunchableEvent
     case 40: OUT(uint64_t, 0) = 1; resp_size(resp, 8); break;  // CreateManagedDisplayLayer
     case 69: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;
     default: UNHANDLED("ISelfController");
@@ -171,6 +180,116 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
+// ------------------------------------------------------------------ ILibraryAppletCreator / Accessor
+typedef struct {
+    uint32_t applet_id, mode;
+    uint32_t state_evt_w, state_evt_r;
+    KEvent *state_evt;
+    bool completed;
+    bool popped_out;
+} LibraryAppletAcc;
+
+static void library_applet_accessor_close(Service *s) {
+    free(s->state);
+}
+
+static void library_applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
+    LibraryAppletAcc *acc = s->state;
+    switch (req->cmd) {
+    case 0:  // GetAppletStateChangedEvent
+        resp->copy_handles[resp->ncopy++] = acc->state_evt_r;
+        break;
+    case 1:  // IsCompleted
+        OUT(uint8_t, 0) = acc->completed ? 1 : 0;
+        resp_size(resp, 1);
+        break;
+    case 10:  // Start
+        LOG("[am] ILibraryAppletAccessor(id=0x%x) Start\n", acc->applet_id);
+        acc->completed = true;
+        pthread_mutex_lock(&g_klock);
+        kernel_signal(acc->state_evt);
+        pthread_mutex_unlock(&g_klock);
+        break;
+    case 20:  // RequestExit
+    case 25:  // Terminate
+    case 150: // RequestForAppletToGetForeground
+        break;
+    case 30:  // GetResult
+        resp->result = 0;
+        break;
+    case 100: // PushInData
+    case 102: // PushInteractiveInData
+        break;
+    case 101: // PopOutData -> IStorage
+        if (!acc->popped_out && acc->applet_id == 0x10) {  // PlayerSelect (Psel): Result(4)+pad(4)+Uid(16)
+            acc->popped_out = true;
+            uint8_t psel[0x18] = {0};
+            memcpy(psel + 8, g_user_id, 16);
+            LOG("[am] ILibraryAppletAccessor(Psel) PopOutData -> Uid\n");
+            ipc_return_object(resp, new_am_storage(psel, sizeof psel));
+        } else {
+            if (!acc->popped_out)
+                LOG("[am] ILibraryAppletAccessor(id=0x%x) PopOutData -> AM_NO_DATA\n", acc->applet_id);
+            resp->result = AM_NO_DATA;
+        }
+        break;
+    case 103: // PopInteractiveOutData
+        resp->result = AM_NO_DATA;
+        break;
+    case 105: // GetPopOutDataEvent
+    case 106: // GetPopInteractiveOutDataEvent
+        resp->copy_handles[resp->ncopy++] = acc->state_evt_r;
+        break;
+    case 110: // NeedsToExitProcess
+        OUT(uint8_t, 0) = 0;
+        resp_size(resp, 1);
+        break;
+    case 120: // GetLibraryAppletInfo
+        OUT(uint32_t, 0) = acc->applet_id;
+        OUT(uint32_t, 4) = acc->mode;
+        OUT(uint32_t, 8) = 1;
+        resp_size(resp, 0x10);
+        break;
+    case 160: // GetIndirectLayerConsumerHandle
+        OUT(uint64_t, 0) = 0;
+        resp_size(resp, 8);
+        break;
+    default:
+        UNHANDLED("ILibraryAppletAccessor");
+    }
+}
+
+static void library_applet_creator(Service *s, IpcReq *req, IpcResp *resp) {
+    (void)s;
+    switch (req->cmd) {
+    case 0: {  // CreateLibraryApplet(AppletId, LibraryAppletMode)
+        LibraryAppletAcc *acc = calloc(1, sizeof *acc);
+        acc->applet_id = IN(uint32_t, 0);
+        acc->mode = IN(uint32_t, 4);
+        acc->state_evt = kernel_create_event_pair(&acc->state_evt_w, &acc->state_evt_r);
+        LOG("[am] ILibraryAppletCreator::CreateLibraryApplet(id=0x%x, mode=%u)\n",
+            acc->applet_id, acc->mode);
+        Service *svc = service_new("ILibraryAppletAccessor", library_applet_accessor, acc);
+        svc->on_close = library_applet_accessor_close;
+        ipc_return_object(resp, svc);
+        break;
+    }
+    case 1:  // TerminateAllLibraryApplets
+        break;
+    case 2:  // AreAnyLibraryAppletsLeft
+        OUT(uint8_t, 0) = 0;
+        resp_size(resp, 1);
+        break;
+    case 10: {  // CreateStorage(size)
+        uint64_t size = (uint64_t)IN(int64_t, 0);
+        ipc_return_object(resp, new_am_storage(NULL, size ? size : 1));
+        break;
+    }
+    default:
+        UNHANDLED("ILibraryAppletCreator");
+    }
+}
+
 static void application_proxy(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
     static const struct { int cmd; const char *name; ServiceHandler h; } subs[] = {
@@ -180,7 +299,7 @@ static void application_proxy(Service *s, IpcReq *req, IpcResp *resp) {
         {3, "IAudioController", generic_ok},
         {4, "IDisplayController", generic_ok},
         {10, "IProcessWindingController", generic_ok},
-        {11, "ILibraryAppletCreator", generic_ok},
+        {11, "ILibraryAppletCreator", library_applet_creator},
         {20, "IApplicationFunctions", application_functions},
         {1000, "IDebugFunctions", generic_ok},
     };

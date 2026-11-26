@@ -393,9 +393,13 @@ static void create_device(void) {
     if (eds3_ext) have_eds3.pNext = have.pNext, have.pNext = &have_eds3;
 #endif
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
+    bool is_radv = false;
     {   // what the driver offers for building pipelines (one line, for #92 reports)
         VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 pr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        if (g_vk.host_import) hostp.pNext = pr.pNext, pr.pNext = &hostp;
         char gpl[96] = "no extension", eds3[160] = "no extension";
 #ifdef VK_EXT_graphics_pipeline_library
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplp = {
@@ -408,6 +412,8 @@ static void create_device(void) {
         snprintf(eds3, sizeof eds3, "not in this build's headers");
 #endif
         vkGetPhysicalDeviceProperties2(g_vk.phys, &pr);
+        is_radv = strstr(drv.driverName, "RADV") != NULL;
+        g_vk.host_import_align = (g_vk.host_import && hostp.minImportedHostPointerAlignment) ? hostp.minImportedHostPointerAlignment : 4096;
 #ifdef VK_EXT_graphics_pipeline_library
         if (gpl_ext)
             snprintf(gpl, sizeof gpl, "%s (fast linking %s, independent interpolation decoration %s)",
@@ -469,7 +475,15 @@ static void create_device(void) {
     bool probe;
     g_vk.lazy_heap = lazy_heap_predicted(budget, &probe);
     g_vk.heap_probe = !g_vk.lazy_heap && probe && g_vk.host_import && have12.bufferDeviceAddress;
-    g_vk.bda = (g_vk.lazy_heap || g_vk.heap_probe) && have12.bufferDeviceAddress;
+    // Non-Zelda games (e.g. Origami King) allocate GPU buffers in sparse VAMM (`ALIAS_BASE`), which needs BDA chunks.
+    // On RADV Zelda keep BDA off unless lazy_heap/heap_probe is active; on Windows / non-Zelda enable when available.
+    bool vamm_bda = (!game_version() || !game_is_zelda()) && g_vk.host_import && have12.bufferDeviceAddress;
+#ifdef __linux__
+    if (!game_version() && is_radv) vamm_bda = false;
+#else
+    (void)is_radv;
+#endif
+    g_vk.bda = (g_vk.lazy_heap || g_vk.heap_probe || vamm_bda) && have12.bufferDeviceAddress;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_FALSE};
@@ -513,12 +527,15 @@ static void create_device(void) {
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
+    b->depthBounds = h->depthBounds;
+    g_vk.depth_bounds = h->depthBounds;
     b->largePoints = h->largePoints;
     b->wideLines = h->wideLines;
     b->imageCubeArray = h->imageCubeArray;
     b->sampleRateShading = h->sampleRateShading;
     b->fragmentStoresAndAtomics = h->fragmentStoresAndAtomics;
     b->vertexPipelineStoresAndAtomics = h->vertexPipelineStoresAndAtomics;
+    b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     b->robustBufferAccess = h->robustBufferAccess;  // guest shaders index cbufs freely: keep OOB reads harmless
     g_vk.ssbo_chunks = h->fragmentStoresAndAtomics && h->vertexPipelineStoresAndAtomics && h->robustBufferAccess;
     b->shaderClipDistance = h->shaderClipDistance;

@@ -77,3 +77,8 @@ void kernel_dump_threads(const char *prefix);
 void kernel_hang_hooks(bool (*check)(uint64_t limit_ns, char *why, size_t n), void (*state)(const char *prefix));
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
 void kernel_set_npdm_info(uint64_t program_id, uint32_t system_resource_size);
+// Sparse VAMM region queries & pre-decommit synchronization for host-imported GPU buffers (exec.c).
+uint64_t kernel_vamm_epoch(void);
+bool kernel_vamm_find(uint64_t addr, uint64_t *out_addr, uint64_t *out_size);
+int kernel_vamm_in_range(uint64_t lo, uint64_t hi, uint64_t *out_addrs, uint64_t *out_sizes, int max);
+void kernel_vamm_unmap_hook(bool (*might_overlap)(uint64_t addr, uint64_t size), void (*before_decommit)(uint64_t addr, uint64_t size));

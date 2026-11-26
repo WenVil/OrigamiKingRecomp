@@ -102,6 +102,8 @@ void rec_CmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkR
 void rec_CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]);
 void rec_CmdSetDepthBias(VkCommandBuffer cb, float constant, float clamp, float slope);
 void rec_CmdSetDepthBiasEnable(VkCommandBuffer cb, VkBool32 on);
+void rec_CmdSetDepthBoundsTestEnable(VkCommandBuffer cb, VkBool32 on);
+void rec_CmdSetDepthBounds(VkCommandBuffer cb, float mn, float mx);
 void rec_CmdSetDepthTestEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthWriteEnable(VkCommandBuffer cb, VkBool32 on);
 void rec_CmdSetDepthCompareOp(VkCommandBuffer cb, VkCompareOp op);

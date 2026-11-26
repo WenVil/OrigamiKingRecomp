@@ -26,6 +26,7 @@
 #include "../screen_filter.h"
 #include "../shader_prep.h"
 #include "../../settings.h"
+#include "../../game_addresses.h"
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static _Atomic uint64_t hud_total_draws, hud_total_wait_ns;
@@ -39,7 +40,9 @@ static uint32_t gc_shift;
 static uint32_t gmem_chunk_shift(void);
 static VkDescriptorSetLayout gmem_chunk_layout(void);
 static void gc_scan_pointers(const uint32_t *w, uint64_t bytes);
-static bool gc_lazy;
+static bool gc_lazy, vamm_mode;
+static bool vamm_might_overlap(uint64_t addr, uint64_t size);
+static void vamm_unmap_sync(uint64_t addr, uint64_t size);
 static int gc_imported;
 static uint64_t gc_imported_bytes, stat_gc_misses;
 static uint64_t gmem_heap_size(void);
@@ -778,7 +781,7 @@ VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
 
 // Per-draw constants that usually repeat the previous draw's (scale table, tint, driver constants): reuse that copy
 // while it's identical, within one submission. slot: one per kind of data.
-enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_SLOTS };
+enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F, DEDUPE_DRV_C, DEDUPE_DRV_C2, DEDUPE_SLOTS };
 static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
     static struct { uint64_t seq, size; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS];
     uint64_t seq = vk_pending_seq();
@@ -805,7 +808,7 @@ static VkSpan guest_copy_ex(uint64_t addr, uint64_t size, bool scan) {
     bool hit = gcopy[slot].seq == seq && gcopy[slot].addr == addr && gcopy[slot].size == size;
     uint64_t heap = 0;
     if (scan) {
-        heap = gmem_heap_size();
+        heap = vamm_mode ? kernel_vamm_epoch() : gmem_heap_size();
         if ((!hit || gcopy[slot].scanned != heap) && gc_scan_needed()) gc_scan_pointers((const uint32_t *)(uintptr_t)addr, size);
         else prof_scan_skipped++;
     }
@@ -939,6 +942,8 @@ static struct {
     uint32_t stencil_ref[2], stencil_mask[2], stencil_vmask[2];
     bool prim_restart;
     uint32_t restart_index;
+    bool db_on;
+    float depth_bounds[2];
     uint64_t copy_row_stride, copy_image_stride;
 } st;
 
@@ -1215,6 +1220,7 @@ static void st_defaults(void) {
     st.stencil_vmask[0] = st.stencil_vmask[1] = 0xFF;
     st.ds[1] = 1; st.ds[2] = 2;
     st.poly[1] = 1; st.poly[2] = 2;
+    st.depth_bounds[1] = 1.0f;
     for (int i = 0; i < 8; i++) { st.blend[i][1] = 2; st.blend[i][2] = 1; st.blend[i][3] = 2; st.blend[i][4] = 1; st.blend[i][5] = 1; st.blend[i][6] = 1; }
 }
 
@@ -1232,8 +1238,10 @@ void vk_exec_init(void) {
     LOG("[vk] GPU timer %s (dynamic resolution goes by %s)\n", gpu_timer_on ? "on" : "off", gpu_timer_on ? "GPU time" : "frame times");
     st_defaults();
     // The heap's chunk / lazy decision now, on this thread, before the render thread and the build workers exist:
-    // they read gc_shift / gc_lazy directly (a buffer copy can come before any shader was translated)
-    gmem_chunk_shift();
+    // they read gc_shift / gc_lazy directly (a buffer copy can come before any shader was translated).
+    // If launched via the UI start screen before game_version_select(), defer until translation/bind runs.
+    kernel_vamm_unmap_hook(vamm_might_overlap, vamm_unmap_sync);
+    if (game_version()) gmem_chunk_shift();
     // The command buffers of every slot, from the pool, before the recorder thread exists: from then on the pool and
     // the buffers are the recorder's (begun, recorded, ended and submitted in packet order)
     for (int i = 0; i < SUBS; i++) {
@@ -1286,15 +1294,15 @@ typedef struct {
 // LARECOMP_VK_STATE_FILTER=0: every draw sets everything, as before.
 enum { SS_PIPE = 1 << 0, SS_DT = 1 << 1, SS_DW = 1 << 2, SS_DOP = 1 << 3, SS_STEN = 1 << 4, SS_SFACE0 = 1 << 5, SS_SFACE1 = 1 << 6,
        SS_BC = 1 << 7, SS_CULL = 1 << 8, SS_FF = 1 << 9, SS_TOPO = 1 << 10, SS_PRE = 1 << 11, SS_DBE = 1 << 12, SS_DB = 1 << 13,
-       SS_VP = 1 << 14, SS_SC = 1 << 15, SS_IB = 1 << 16, SS_VI = 1 << 17 };
+       SS_VP = 1 << 14, SS_SC = 1 << 15, SS_IB = 1 << 16, SS_VI = 1 << 17, SS_DBTE = 1 << 18, SS_DBB = 1 << 19 };
 static struct {
     uint32_t known;  // SS_* bits: the value below is what the command buffer has
     uint32_t vb_known;  // per vertex binding
     const void *pipe;   // the Pipe bound (a building one has no handle yet: WAIT_PIPES)
-    VkBool32 dt, dw, sten, pre, dbe;
+    VkBool32 dt, dw, sten, pre, dbe, dbte;
     VkCompareOp dop;
     uint32_t sface[2][7];  // fail, pass, depth fail, compare, compare mask, write mask, reference
-    float bc[4], db[3];
+    float bc[4], db[3], dbb[2];
     VkCullModeFlags cull;
     VkFrontFace ff;
     VkPrimitiveTopology topo;
@@ -1613,6 +1621,10 @@ static void dyn_defaults(VkCommandBuffer cb) {
     rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
                       VK_COMPARE_OP_ALWAYS);
     rec_CmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    if (g_vk.depth_bounds) {
+        rec_CmdSetDepthBoundsTestEnable(cb, VK_FALSE);
+        rec_CmdSetDepthBounds(cb, 0.0f, 1.0f);
+    }
 }
 
 typedef struct { uint64_t key; VkPipeline pipe; } PipeEnt;
@@ -1665,10 +1677,14 @@ static VkPipeline clear_pipeline(int index, int kind, uint32_t mask, bool depth,
         if ((int)i == index) cba[i].colorWriteMask = mask & 0xF;
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                               .attachmentCount = pass_ncolor, .pAttachments = cba};
-    VkDynamicState dyn[NDYN + 1];
+    VkDynamicState dyn[NDYN + 3];
     memcpy(dyn, DYN, sizeof DYN);
     uint32_t ndyn = NDYN;
-    fullscreen_vertex_dyn(dyn, &ndyn, NDYN + 1);
+    if (g_vk.depth_bounds) {
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE;
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+    }
+    fullscreen_vertex_dyn(dyn, &ndyn, NDYN + 3);
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = ndyn, .pDynamicStates = dyn};
     VkPipelineRenderingCreateInfo rinfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = pass_ncolor,
@@ -1882,9 +1898,11 @@ static void compile_program(void *arg) {
 
 // Translates both stages (false: failed, logged). Holds the translator for the whole program.
 static bool translate_program_now(Prog *p) {
-    maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
-    maxwell_gmem_chunk_shift = gmem_chunk_shift();
+    uint32_t sh = gmem_chunk_shift();
+    maxwell_gmem_vamm = vamm_mode;
+    maxwell_gmem_base = vamm_mode ? ALIAS_BASE : HEAP_BASE;
+    maxwell_gmem_size = vamm_mode ? ALIAS_SIZE : HEAP_MAX;
+    maxwell_gmem_chunk_shift = sh;
     pthread_mutex_lock(&translate_lock);
     p->vi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], STAGE_VERTEX, &p->vkey);
     if (p->vi->msl) {
@@ -2358,7 +2376,7 @@ typedef struct {
     VkPipelineDepthStencilStateCreateInfo ds;
     VkPipelineColorBlendAttachmentState cba[8];
     VkPipelineColorBlendStateCreateInfo cb;
-    VkDynamicState dyn[NDYN + 1];  // (+ the vertex layout with dynamic vertex input: draw_ sets it)
+    VkDynamicState dyn[NDYN + 3];  // (+ depthBounds + the vertex layout with dynamic vertex input: draw_ sets it)
     VkPipelineDynamicStateCreateInfo dy;
     VkPipelineRenderingCreateInfo ri;
     VkGraphicsPipelineCreateInfo pi;
@@ -2408,9 +2426,14 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
     c->cb = (VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                   .attachmentCount = k->ncolor, .pAttachments = c->cba};
     memcpy(c->dyn, DYN, sizeof DYN);
-    if (g_vk.vids) c->dyn[NDYN] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
+    uint32_t ndyn = NDYN;
+    if (g_vk.depth_bounds) {
+        c->dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE;
+        c->dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+    }
+    if (g_vk.vids) c->dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
     c->dy = (VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-                                               .dynamicStateCount = NDYN + g_vk.vids, .pDynamicStates = c->dyn};
+                                               .dynamicStateCount = ndyn, .pDynamicStates = c->dyn};
     c->ri = (VkPipelineRenderingCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = k->ncolor,
                                             .pColorAttachmentFormats = k->color, .depthAttachmentFormat = k->depth,
                                             .stencilAttachmentFormat = k->stencil};
@@ -3478,6 +3501,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
         return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
     }
+    if (k == 2 && stage == 5) {  // compute driver image handle slots c[2][0x120 + slot * 8]
+        uint32_t drv2[0x200 / 4] = {0};
+        for (int i = 0; i < 8; i++) drv2[(0x120 + i * 8) / 4] = 0x80000000u | (uint32_t)i;
+        uint64_t size = si->cbuf_size[2] > sizeof drv2 ? sizeof drv2 : (si->cbuf_size[2] < 0x160 ? 0x160 : si->cbuf_size[2]);
+        return ubo_span(copy_dedupe(DEDUPE_DRV_C2, drv2, size, 256), size);
+    }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
     uint64_t size = si->cbuf_size[k] ? si->cbuf_size[k] : 256;
@@ -3925,6 +3954,26 @@ static uint8_t gc_remembered[GC_MAX]; // chunks shaders reached without a bind (
 static bool gc_file_loaded;
 static uint64_t gc_remembered_heap;   // the heap size the remembered chunks were imported at this boot (0: not yet)
 
+// Sparse VAMM host-imported spans (each inside ONE 16 MiB bucket [c0, c1) of ALIAS_BASE..ALIAS_BASE+ALIAS_SIZE).
+#define VIMP_MAX 1024
+typedef struct {
+    uint64_t addr, size;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    uint64_t bda;
+    uint64_t last_seq;
+    uint32_t id;
+} VImp;
+static VImp vimp[VIMP_MAX];
+static int nvimp;
+static uint32_t vimp_next_id = 1;
+static pthread_mutex_t vimp_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gc_direct_bytes_size(uint64_t size) {
+    uint64_t lim = g_vk.props.limits.maxStorageBufferRange;
+    return lim && size > lim ? lim & ~3ull : size;
+}
+typedef struct { uint64_t sw, size; VkBuffer buf; uint32_t id; } VDirEnt;
+
 // cache/gmem_chunks.txt: one heap byte offset (hex) per line of a chunk shaders reached without a bind. Offsets, not
 // chunk numbers: the chunk size depends on the GPU. Loaded once, into gc_remembered; written whenever one is added.
 static void gc_remembered_load(void) {
@@ -3979,10 +4028,35 @@ static int gc_shift_decided = -1;
 static void gmem_chunk_decide(void);
 static pthread_once_t gc_decide_once = PTHREAD_ONCE_INIT;
 static uint32_t gmem_chunk_shift(void) {
+    if (!game_version()) return 0;
     pthread_once(&gc_decide_once, gmem_chunk_decide);
     return (uint32_t)gc_shift_decided;
 }
 static void gmem_chunk_decide(void) {
+    vamm_mode = game_version() && !game_is_zelda();
+    if (vamm_mode) {
+        if (g_vk.host_import && g_vk.bda && g_vk.ssbo_chunks && !getenv("LARECOMP_VK_NO_GMEM")) {
+            gc_lazy = true;
+            gc_shift = 24;  // 16 MiB VAMM buckets across 128 GiB ALIAS_SIZE
+            gc_n = GMEM_VAMM_BUCKETS;
+            maxwell_gmem_vamm = true;
+            maxwell_gmem_lazy = true;
+            maxwell_gmem_fs_miss = getenv("LARECOMP_VK_GMEM_FS_MISS") && atoi(getenv("LARECOMP_VK_GMEM_FS_MISS")) != 0;
+            LOG("[vk] VAMM sparse GPU memory enabled: 16 MB BDA chunks over %llx..%llx (host_import_align=%llu)\n",
+                (unsigned long long)ALIAS_BASE, (unsigned long long)(ALIAS_BASE + ALIAS_SIZE),
+                (unsigned long long)(g_vk.host_import_align ? g_vk.host_import_align : 4096));
+        } else {
+            LOG("[vk] warning: VAMM sparse GPU memory unavailable (host_import=%d bda=%d ssbo_chunks=%d)\n",
+                g_vk.host_import, g_vk.bda, g_vk.ssbo_chunks);
+            gc_lazy = false;
+            gc_shift = 0;
+            gc_n = 0;
+            maxwell_gmem_vamm = false;
+            maxwell_gmem_lazy = false;
+        }
+        gc_shift_decided = (int)gc_shift;
+        return;
+    }
     int shift;
     const char *e = getenv("LARECOMP_VK_GMEM_CHUNK_MB");
     uint64_t lim = g_vk.props.limits.maxStorageBufferRange;
@@ -4076,7 +4150,164 @@ static void snap_ring_import_tail(void) {
 // 8-byte-aligned word pair that happens to look like a heap address imports a chunk for nothing: bounded, and logged.
 #define GC_SCAN_MAX 48
 static int gc_scan_warned;
+static void vamm_touch(uint64_t a, uint64_t sz) {
+    if (!gc_lazy || !vamm_mode || !gc_shift) return;
+    uint64_t vlo = ALIAS_BASE, vhi = ALIAS_BASE + ALIAS_SIZE;
+    if (a >= vhi) return;
+    uint64_t end = sz ? (a > vhi - sz ? vhi : a + sz) : (a + 1);
+    if (a < vlo) a = vlo;
+    if (end <= a) return;
+    uint64_t align = g_vk.host_import_align >= 4096 ? g_vk.host_import_align : 4096;
+    uint64_t c_lo = (a - vlo) >> gc_shift;
+    uint64_t c_hi = (end - 1 - vlo) >> gc_shift;
+    for (uint64_t c = c_lo; c <= c_hi; c++) {
+        uint64_t b0 = vlo + (c << gc_shift), b1 = b0 + (1ull << gc_shift);
+        uint64_t q0 = a > b0 ? a : b0, q1 = end < b1 ? end : b1;
+        pthread_mutex_lock(&vimp_lock);
+        bool covered = false;
+        for (int i = 0; i < nvimp; i++) {
+            if (vimp[i].addr <= q0 && vimp[i].addr + vimp[i].size >= q1) { covered = true; break; }
+        }
+        pthread_mutex_unlock(&vimp_lock);
+        if (covered) continue;
+        uint64_t addrs[32], sizes[32];
+        int nreg = kernel_vamm_in_range(b0, b1, addrs, sizes, 32);
+        for (int r = 0; r < nreg; r++) {
+            uint64_t r0 = addrs[r], r1 = r0 + sizes[r];
+            if (r1 <= q0 || r0 >= q1) continue;
+            uint64_t lo = (r0 + align - 1) & ~(align - 1);
+            uint64_t hi = r1 & ~(align - 1);
+            if (hi <= lo) continue;
+            pthread_mutex_lock(&vimp_lock);
+            bool have = false;
+            for (int i = 0; i < nvimp; i++)
+                if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { have = true; break; }
+            pthread_mutex_unlock(&vimp_lock);
+            if (have) continue;
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            if (host_import_ptr((void *)(uintptr_t)lo, hi - lo, &buf, &mem, true) != VK_SUCCESS) {
+                static int warned;
+                if (warned++ < 8) LOG("[vk] VAMM import %llx+%llx failed\n", (unsigned long long)lo, (unsigned long long)(hi - lo));
+                continue;
+            }
+            VkBufferDeviceAddressInfo ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
+            uint64_t bda = vkGetBufferDeviceAddress(g_vk.dev, &ai);
+            pthread_mutex_lock(&vimp_lock);
+            bool dup = false;
+            for (int i = 0; i < nvimp; i++)
+                if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { dup = true; break; }
+            if (dup) {
+                pthread_mutex_unlock(&vimp_lock);
+                vkDestroyBuffer(g_vk.dev, buf, NULL);
+                vkFreeMemory(g_vk.dev, mem, NULL);
+                continue;
+            }
+            for (int i = nvimp - 1; i >= 0; i--) {
+                if (vimp[i].addr < hi && vimp[i].addr + vimp[i].size > lo) {
+                    vk_defer_buffer(vimp[i].buf, vimp[i].mem);
+                    gc_imported_bytes -= vimp[i].size;
+                    gc_imported--;
+                    vimp[i] = vimp[--nvimp];
+                }
+            }
+            if (nvimp < VIMP_MAX) {
+                uint32_t id = vimp_next_id++;
+                if (!id) id = vimp_next_id++;
+                vimp[nvimp++] = (VImp){lo, hi - lo, buf, mem, bda, vk_pending_seq(), id};
+                gc_imported++;
+                gc_imported_bytes += (hi - lo);
+                gc_gen++;
+            } else {
+                static int full_warned;
+                if (!full_warned++) LOG("[vk] VAMM import table full (%d)\n", VIMP_MAX);
+                vk_defer_buffer(buf, mem);
+            }
+            pthread_mutex_unlock(&vimp_lock);
+        }
+    }
+}
+
+static bool vamm_covers(uint64_t a, uint64_t sz) {
+    if (!sz || a < ALIAS_BASE || a - ALIAS_BASE >= ALIAS_SIZE || sz > ALIAS_SIZE - (a - ALIAS_BASE)) return false;
+    vamm_touch(a, sz);
+    pthread_mutex_lock(&vimp_lock);
+    uint64_t cur = a, end = a + sz;
+    while (cur < end) {
+        uint64_t next = cur;
+        for (int i = 0; i < nvimp; i++) {
+            if (vimp[i].addr <= cur && vimp[i].addr + vimp[i].size > cur) {
+                uint64_t e = vimp[i].addr + vimp[i].size;
+                if (e > next) next = e;
+            }
+        }
+        if (next == cur) break;
+        cur = next;
+    }
+    pthread_mutex_unlock(&vimp_lock);
+    return cur >= end;
+}
+
+static bool vamm_might_overlap(uint64_t addr, uint64_t size) {
+    if (!vamm_mode || !size) return false;
+    uint64_t end = addr + size;
+    pthread_mutex_lock(&vimp_lock);
+    bool hit = false;
+    for (int i = 0; i < nvimp; i++)
+        if (vimp[i].addr < end && vimp[i].addr + vimp[i].size > addr) { hit = true; break; }
+    pthread_mutex_unlock(&vimp_lock);
+    return hit;
+}
+
+static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
+    if (!size) return;
+    uint64_t end = addr + size;
+    VImp dead[64];
+    int ndead = 0;
+    pthread_mutex_lock(&vimp_lock);
+    for (int i = nvimp - 1; i >= 0 && ndead < 64; i--) {
+        if (vimp[i].addr < end && vimp[i].addr + vimp[i].size > addr) {
+            dead[ndead++] = vimp[i];
+            gc_imported_bytes -= vimp[i].size;
+            gc_imported--;
+            vimp[i] = vimp[--nvimp];
+            gc_gen++;
+        }
+    }
+    pthread_mutex_unlock(&vimp_lock);
+    if (!ndead) return;
+    rec_drain_published();
+    uint64_t cur_pending = vk_pending_seq(), wait_s = 0;
+    for (int i = 0; i < ndead; i++)
+        if (dead[i].last_seq < cur_pending && dead[i].last_seq > wait_s) wait_s = dead[i].last_seq;
+    if (wait_s && wait_s > vk_completed_seq()) vk_wait_seq(wait_s);
+    for (int i = 0; i < ndead; i++) {
+        if (dead[i].last_seq < cur_pending) {
+            vkDestroyBuffer(g_vk.dev, dead[i].buf, NULL);
+            vkFreeMemory(g_vk.dev, dead[i].mem, NULL);
+        } else {
+            vk_defer_buffer(dead[i].buf, dead[i].mem);
+        }
+    }
+}
+
 static void gc_scan_pointers(const uint32_t *w, uint64_t bytes) {
+    if (vamm_mode) {
+        prof_scan_calls++;
+        prof_scan_bytes += bytes;
+        for (uint64_t i = 0; i + 1 < bytes / 4; i += 2) {
+            uint64_t v = (uint64_t)w[i] | (uint64_t)w[i + 1] << 32;
+            if (v < ALIAS_BASE || v - ALIAS_BASE >= ALIAS_SIZE) continue;
+            pthread_mutex_lock(&vimp_lock);
+            bool cov = false;
+            for (int j = 0; j < nvimp; j++)
+                if (vimp[j].addr <= v && vimp[j].addr + vimp[j].size > v) { cov = true; break; }
+            pthread_mutex_unlock(&vimp_lock);
+            if (cov) continue;
+            if (kernel_vamm_find(v, NULL, NULL)) vamm_touch(v, 4096);
+        }
+        return;
+    }
     uint64_t heap = gmem_heap_size();
     prof_scan_calls++;
     prof_scan_bytes += bytes;
@@ -4101,6 +4332,7 @@ static void gc_scan_pointers(const uint32_t *w, uint64_t bytes) {
 // Whether a pointer scan can still import anything: some chunk of the heap mapped so far isn't imported (and the
 // scan's import limit isn't used up). Once every chunk is in, the scans are skipped (guest_copy_ex).
 static bool gc_scan_needed(void) {
+    if (vamm_mode) return true;
     static uint64_t c_heap;
     static uint32_t c_gen;
     static int c_scanned = -1, c_warned;
@@ -4143,7 +4375,9 @@ static void gmem_chunk_layout_make(void) {
     static VkDescriptorSetLayoutBinding lb[GC_MAX];
     uint32_t nb = 0;
     if (gc_lazy) {
-        lb[nb++] = (VkDescriptorSetLayoutBinding){GMEM_CHUNK_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, st_, NULL};
+        lb[nb++] = (VkDescriptorSetLayoutBinding){GMEM_CHUNK_BINDING,
+                                                  vamm_mode ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                                  1, st_, NULL};
         lb[nb++] = (VkDescriptorSetLayoutBinding){GMEM_MISS_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, st_, NULL};
         for (int k = 0; k < GMEM_DIRECT_MAX; k++)
             lb[nb++] = (VkDescriptorSetLayoutBinding){GMEM_DIRECT_BINDING + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, st_, NULL};
@@ -4159,10 +4393,10 @@ static void gmem_chunk_layout_make(void) {
 // handful of storage buffer chunk combinations, so a draw binds a set it already has (no allocation, no update).
 #define GC_SET_CACHE 32
 static uint64_t gc_direct_bytes(int k) {  // (GDir<k>'s range: the chunk, within the storage buffer range limit)
-    uint64_t lim = g_vk.props.limits.maxStorageBufferRange;
-    return lim && gc[k].size > lim ? lim & ~3ull : gc[k].size;
+    return gc_direct_bytes_size(gc[k].size);
 }
-static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX]) {
+static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX], const VDirEnt vdir[GMEM_DIRECT_MAX]) {
+    uint32_t miss_n = (uint32_t)(vamm_mode ? GMEM_VAMM_BUCKETS : GC_MAX);
     if (!gc_dummy) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096,
                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -4170,19 +4404,19 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX]) {
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &gc_dummy, &gc_dummy_mem, &info));
         memset(info.pMappedData, 0, 4096);
-        bi.size = sizeof(uint32_t) * 2 * GC_MAX;  // n[GC_MAX] accesses, w[GC_MAX] lowest word index hit
+        bi.size = sizeof(uint32_t) * 2 * miss_n;  // n[miss_n] accesses, w[miss_n] lowest word index hit
         ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &gc_miss_buf, &gc_miss_mem, &info));
         gc_miss = info.pMappedData;
-        memset(gc_miss, 0, sizeof(uint32_t) * GC_MAX);
-        memset(gc_miss + GC_MAX, 0xFF, sizeof(uint32_t) * GC_MAX);
+        memset(gc_miss, 0, sizeof(uint32_t) * miss_n);
+        memset(gc_miss + miss_n, 0xFF, sizeof(uint32_t) * miss_n);
     }
     uint64_t seq = vk_pending_seq();
     // A boot, or a reboot: the chunks shaders reached without a bind last time (this process, or cache/gmem_chunks.txt),
     // before they miss again. Once a boot per heap size (a chunk beyond the heap mapped so far comes when it grows) -
     // not "while nothing is imported": copies and storage buffers import chunks before the first set is built.
-    if (gc_lazy && gc_remembered_heap != gmem_heap_size()) {
+    if (!vamm_mode && gc_lazy && gc_remembered_heap != gmem_heap_size()) {
         gc_remembered_heap = gmem_heap_size();
         gc_remembered_load();
         for (int k = 0; k < gc_n; k++) if (gc_remembered[k] && !gc[k].buf) gc_import(k);
@@ -4204,7 +4438,61 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX]) {
     static VkWriteDescriptorSet w[GC_MAX + 2 + GMEM_DIRECT_MAX];
     VkDescriptorSet set = vk_alloc_set(gmem_chunk_layout());
     uint32_t nw = 0;
-    if (gc_lazy) {  // GChunks: uvec4 per chunk = device address lo, hi, words (0: not imported), 0
+    if (vamm_mode) {
+        if (!ncache) {
+            static uint32_t vtab[GMEM_VAMM_TOTAL * 4];
+            static uint32_t vtab_gen;
+            if (!vtab_gen || vtab_gen != gc_gen) {
+                memset(vtab, 0, sizeof(uint32_t) * GMEM_VAMM_BUCKETS * 4);
+                uint32_t ex_next = GMEM_VAMM_BUCKETS;
+                pthread_mutex_lock(&vimp_lock);
+                for (int i = 0; i < nvimp; i++) {
+                    uint64_t off = vimp[i].addr - ALIAS_BASE;
+                    uint32_t c = (uint32_t)(off >> gc_shift);
+                    if (c >= GMEM_VAMM_BUCKETS) continue;
+                    uint32_t sw = (uint32_t)((off & ((1ull << gc_shift) - 1)) >> 2);
+                    uint32_t ew = sw + (uint32_t)(vimp[i].size >> 2);
+                    uint32_t blo = (uint32_t)vimp[i].bda, bhi = (uint32_t)(vimp[i].bda >> 32);
+                    vimp[i].last_seq = seq;
+                    if (!vtab[c * 4 + 3]) {
+                        vtab[c * 4 + 0] = blo; vtab[c * 4 + 1] = bhi; vtab[c * 4 + 2] = sw; vtab[c * 4 + 3] = ew;
+                    } else if (ex_next < GMEM_VAMM_TOTAL) {
+                        uint32_t ex = ex_next++;
+                        vtab[ex * 4 + 0] = vtab[c * 4 + 0];
+                        vtab[ex * 4 + 1] = vtab[c * 4 + 1];
+                        vtab[ex * 4 + 2] = vtab[c * 4 + 2];
+                        vtab[ex * 4 + 3] = vtab[c * 4 + 3];
+                        vtab[c * 4 + 0] = blo;
+                        vtab[c * 4 + 1] = bhi;
+                        vtab[c * 4 + 2] = sw | ((ex - GMEM_VAMM_BUCKETS) << 22);
+                        vtab[c * 4 + 3] = ew | 0x80000000u;
+                    }
+                }
+                pthread_mutex_unlock(&vimp_lock);
+                vtab_gen = gc_gen ? gc_gen : 1;
+            } else {
+                pthread_mutex_lock(&vimp_lock);
+                for (int i = 0; i < nvimp; i++) vimp[i].last_seq = seq;
+                pthread_mutex_unlock(&vimp_lock);
+            }
+            tab_span = vk_transient_copy(vtab, sizeof vtab, 256);
+        }
+        bi[0] = (VkDescriptorBufferInfo){tab_span.buf, tab_span.off, sizeof(uint32_t) * GMEM_VAMM_TOTAL * 4};
+        bi[1] = (VkDescriptorBufferInfo){gc_miss_buf, 0, sizeof(uint32_t) * 2 * miss_n};
+        w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = GMEM_CHUNK_BINDING,
+                                         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0]};
+        w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = GMEM_MISS_BINDING,
+                                         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]};
+        for (int j = 0; j < GMEM_DIRECT_MAX; j++) {
+            bi[2 + j] = (vdir && vdir[j].buf) ? (VkDescriptorBufferInfo){vdir[j].buf, 0, gc_direct_bytes_size(vdir[j].size)}
+                                              : (VkDescriptorBufferInfo){gc_dummy, 0, 4096};
+            w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = GMEM_DIRECT_BINDING + j,
+                                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2 + j]};
+        }
+        int slot = ncache < GC_SET_CACHE ? ncache++ : (next++ % GC_SET_CACHE);
+        cache[slot].set = set;
+        memcpy(cache[slot].dk, dk, sizeof cache[slot].dk);
+    } else if (gc_lazy) {  // GChunks: uvec4 per chunk = device address lo, hi, words (0: not imported), 0
         if (!ncache) {
             static uint32_t tab[GC_MAX * 4];
             for (int k = 0; k < gc_n; k++) {
@@ -4249,15 +4537,46 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX]) {
 // GMEM_DIRECT_MAX): gd[] for the shaders' GDirect push constants (the range each GDir<k> covers), dk[] the chunks for
 // the set's GDir<k> bindings. A range over two chunks gives both. Accesses there are storage buffer loads, not the table.
 // LARECOMP_VK_GMEM_DIRECT=0: none (every access through the table, as before; no shader change).
-static void gmem_direct_pick(uint32_t stages, uint32_t gd[GMEM_DIRECT_MAX * 4], int dk[GMEM_DIRECT_MAX]) {
+static void gmem_direct_pick(uint32_t stages, uint32_t gd[GMEM_DIRECT_MAX * 4], int dk[GMEM_DIRECT_MAX], VDirEnt vdir[GMEM_DIRECT_MAX]) {
     static int on = -1;
     if (on < 0) {
         on = !getenv("LARECOMP_VK_GMEM_DIRECT") || atoi(getenv("LARECOMP_VK_GMEM_DIRECT")) != 0;
         if (!on) LOG("[vk] lazy chunks: storage buffer chunks through the table too (LARECOMP_VK_GMEM_DIRECT=0)\n");
     }
     memset(gd, 0, sizeof(uint32_t) * GMEM_DIRECT_MAX * 4);
+    memset(vdir, 0, sizeof(VDirEnt) * GMEM_DIRECT_MAX);
     for (int j = 0; j < GMEM_DIRECT_MAX; j++) dk[j] = -1;
     int n = 0;
+    if (vamm_mode) {
+        pthread_mutex_lock(&vimp_lock);
+        uint64_t seq = vk_pending_seq();
+        for (int stage = 0; on && stage < 2; stage++) {
+            if (!(stages & (1u << stage))) continue;
+            for (int i = 0; i < 16 && n < GMEM_DIRECT_MAX; i++) {
+                uint64_t a = sbufs(stage)[i].addr, sz = sbufs(stage)[i].size;
+                if (a < ALIAS_BASE || a - ALIAS_BASE >= ALIAS_SIZE) continue;
+                uint64_t end = sz ? (a > ALIAS_BASE + ALIAS_SIZE - sz ? ALIAS_BASE + ALIAS_SIZE : a + sz) : (a + 1);
+                for (int k = 0; k < nvimp && n < GMEM_DIRECT_MAX; k++) {
+                    if (vimp[k].addr >= end || vimp[k].addr + vimp[k].size <= a) continue;
+                    int j = 0;
+                    while (j < n && (uint32_t)dk[j] != vimp[k].id) j++;
+                    if (j < n) continue;
+                    uint64_t sw = (vimp[k].addr - ALIAS_BASE) >> 2;
+                    uint64_t bytes = gc_direct_bytes_size(vimp[k].size);
+                    vimp[k].last_seq = seq;
+                    dk[n] = (int)vimp[k].id;
+                    vdir[n] = (VDirEnt){sw, vimp[k].size, vimp[k].buf, vimp[k].id};
+                    gd[n * 4 + 0] = (uint32_t)sw;
+                    gd[n * 4 + 1] = (uint32_t)(bytes >> 2);
+                    gd[n * 4 + 2] = (uint32_t)(sw >> 32);
+                    gd[n * 4 + 3] = 0;
+                    n++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&vimp_lock);
+        return;
+    }
     for (int stage = 0; on && stage < 2; stage++) {
         if (!(stages & (1u << stage))) continue;
         for (int i = 0; i < 16 && n < GMEM_DIRECT_MAX; i++) {
@@ -4288,6 +4607,15 @@ static void gmem_chunk_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeli
     if (log_sb < 0) log_sb = getenv("LARECOMP_LOG_GMEM_SBUF") != NULL;
     for (int stage = 0; stage < 6; stage++) {
         if (!(stages & (1u << stage))) continue;
+        if (vamm_mode) {
+            for (int i = 0; i < 16; i++) {
+                uint64_t a = sbufs(stage)[i].addr, sz = sbufs(stage)[i].size;
+                if (a >= ALIAS_BASE && a - ALIAS_BASE < ALIAS_SIZE) vamm_touch(a, sz);
+                uint64_t ua = st.ubuf[stage][i].addr, usz = st.ubuf[stage][i].size;
+                if (ua >= ALIAS_BASE && ua - ALIAS_BASE < ALIAS_SIZE) vamm_touch(ua, usz);
+            }
+            continue;
+        }
         for (int i = 0; i < 16; i++) {
             uint64_t a = sbufs(stage)[i].addr, sz = sbufs(stage)[i].size;  // (overlap: a snapshotted range's copy - its chunk)
             if (a < HEAP_BASE || a - HEAP_BASE >= HEAP_MAX) continue;
@@ -4302,9 +4630,10 @@ static void gmem_chunk_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeli
     }
     uint32_t gd[GMEM_DIRECT_MAX * 4];
     int dk[GMEM_DIRECT_MAX] = {-1, -1, -1, -1};
+    VDirEnt vdir[GMEM_DIRECT_MAX] = {0};
     bool direct = gc_lazy && bp == VK_PIPELINE_BIND_POINT_GRAPHICS;
-    if (direct) gmem_direct_pick(stages, gd, dk);
-    VkDescriptorSet set = gmem_chunk_set(dk);
+    if (direct) gmem_direct_pick(stages, gd, dk, vdir);
+    VkDescriptorSet set = gmem_chunk_set(dk, vdir);
     rec_CmdBindDescriptorSets(cb, bp, layout, set_index, 1, &set, 0, NULL);
     if (direct) rec_CmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof gd, gd);
 }
@@ -4313,6 +4642,26 @@ static void gmem_chunk_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeli
 // that missed is logged (a pointer the game keeps in a uniform buffer, which no bind told us about).
 static void gc_frame(void) {
     if (!gc_shift || !gc_miss || !gc_lazy) return;
+    if (vamm_mode) {
+        const uint64_t *m64 = (const uint64_t *)gc_miss;
+        for (int k2 = 0; k2 < GMEM_VAMM_BUCKETS / 2; k2++) {
+            if (!m64[k2]) continue;
+            for (int sub = 0; sub < 2; sub++) {
+                int k = k2 * 2 + sub;
+                uint32_t m = gc_miss[k], w = gc_miss[GMEM_VAMM_BUCKETS + k];
+                if (!m) continue;
+                gc_miss[k] = 0;
+                gc_miss[GMEM_VAMM_BUCKETS + k] = 0xFFFFFFFFu;
+                stat_gc_misses += m;
+                uint64_t miss_addr = ALIAS_BASE + ((uint64_t)k << gc_shift) + ((uint64_t)w << 2);
+                static int nlog;
+                if (nlog++ < 40) LOG("[vk] VAMM chunk %d (%llx): %u shader accesses before import, lowest %llx: importing for next frame\n",
+                                     k, (unsigned long long)(ALIAS_BASE + ((uint64_t)k << gc_shift)), m, (unsigned long long)miss_addr);
+                vamm_touch(miss_addr, 4096);
+            }
+        }
+        return;
+    }
     for (int k = 0; k < gc_n; k++) {
         uint32_t m = gc_miss[k], w = gc_miss[GC_MAX + k];
         if (!m) continue;
@@ -4329,6 +4678,34 @@ static void gc_frame(void) {
 
 // In lazy mode the heap-side offsets of a copy are in chunks: one vkCmdCopyBuffer per chunk piece. other = the GPU side.
 static void gmem_copy(VkCommandBuffer cb, VkBuffer other, const VkBufferCopy *cp, int n, bool to_heap) {
+    if (vamm_mode) {
+        uint64_t seq = vk_pending_seq();
+        for (int i = 0; i < n; i++) {
+            uint64_t cur = ALIAS_BASE + (to_heap ? cp[i].dstOffset : cp[i].srcOffset);
+            uint64_t o = to_heap ? cp[i].srcOffset : cp[i].dstOffset, left = cp[i].size;
+            while (left) {
+                pthread_mutex_lock(&vimp_lock);
+                VImp *found = NULL;
+                for (int k = 0; k < nvimp; k++)
+                    if (vimp[k].addr <= cur && vimp[k].addr + vimp[k].size > cur) { found = &vimp[k]; break; }
+                VkBuffer buf = VK_NULL_HANDLE;
+                uint64_t in = 0, piece = 0;
+                if (found) {
+                    found->last_seq = seq;
+                    buf = found->buf;
+                    in = cur - found->addr;
+                    piece = found->size - in < left ? found->size - in : left;
+                }
+                pthread_mutex_unlock(&vimp_lock);
+                if (!buf || !piece) break;
+                VkBufferCopy c = to_heap ? (VkBufferCopy){o, in, piece} : (VkBufferCopy){in, o, piece};
+                if (to_heap) rec_CmdCopyBuffer(cb, other, buf, 1, &c);
+                else rec_CmdCopyBuffer(cb, buf, other, 1, &c);
+                cur += piece; o += piece; left -= piece;
+            }
+        }
+        return;
+    }
     if (!gc_lazy) {
         if (to_heap) rec_CmdCopyBuffer(cb, other, gmem_buf, (uint32_t)n, cp);
         else rec_CmdCopyBuffer(cb, gmem_buf, other, (uint32_t)n, cp);
@@ -4372,7 +4749,7 @@ static bool gmem_covers(uint64_t off, uint64_t size) {
 #define GFAST_SIZE (32ull << 20)
 static VkBuffer gfast_buf;
 static VmaAllocation gfast_mem;
-static uint32_t gmap_tab[(GMAP_MAX + 1) * 4];  // this dispatch's table (stage_set copies it into binding 20)
+static uint32_t gmap_tab[(GMAP_MAX * 2 + 1) * 4];  // this dispatch's table (stage_set copies it into binding 20)
 static VkBufferCopy gfast_cp[GMAP_MAX];       // its copies heap -> gfast_buf (reversed after a storing dispatch)
 static int gfast_n;
 static uint16_t gfast_slots[GMAP_MAX];        // the storage slots each table range holds
@@ -4468,20 +4845,27 @@ static void gfast_prepare(VkCommandBuffer cb) {
     if (on < 0) { const char *e = getenv("LARECOMP_VK_GMEM_FAST"); on = !e || atoi(e) != 0; }
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
-    if (!gc_lazy) gmem_info();  // (the heap import, made on first use)
+    if (!gc_lazy && !vamm_mode) gmem_info();  // (the heap import, made on first use)
     gfast_info();
-    if (!on || (!gmem_buf && !gc_lazy)) return;
+    if (!on || (vamm_mode ? !gc_lazy : (!gmem_buf && !gc_lazy))) return;
     gfast_flags_poll();
-    uint64_t sa[16], ss[16], top = gc_lazy ? gmem_heap_size() : gmem_size;
-    for (int i = 0; i < 16; i++) {  // heap offsets of the bound storage buffers (overlap: a snapshotted range's copy)
+    uint64_t sa[16], ss[16], top = vamm_mode ? ALIAS_SIZE : (gc_lazy ? gmem_heap_size() : gmem_size);
+    uint64_t gbase = vamm_mode ? ALIAS_BASE : HEAP_BASE;
+    for (int i = 0; i < 16; i++) {  // offsets of the bound storage buffers (overlap: a snapshotted range's copy)
         uint64_t a = sbufs(5)[i].addr, sz = sbufs(5)[i].size;
-        bool use = a && sz && a >= HEAP_BASE && gmem_covers(a - HEAP_BASE, sz);
-        sa[i] = use ? a - HEAP_BASE : 0, ss[i] = use ? sz : 0;
+        bool use = false;
+        if (a && sz) {
+            if (vamm_mode) use = vamm_covers(a, sz);
+            else use = a >= HEAP_BASE && gmem_covers(a - HEAP_BASE, sz);
+        }
+        sa[i] = use ? a - gbase : 0, ss[i] = use ? sz : 0;
     }
     GmapEnt r[16];
     uint64_t off = 0;
     int m = gmap_build(sa, ss, top, (uint64_t)GFAST_FLAG_WORD * 4, r, gmap_tab, &off);
     if (m < 0) { memset(gmap_tab, 0, sizeof gmap_tab); return; }  // (too much: the heap as before; the flags sit above)
+    if (vamm_mode)
+        for (int i = 0; i < m; i++) gmap_tab[(GMAP_MAX + 1 + i) * 4 + 0] = (uint32_t)(r[i].lo >> 32);
     VkBufferCopy cp[16];
     for (int i = 0; i < m; i++) {
         cp[i] = (VkBufferCopy){r[i].lo, r[i].off, r[i].hi - r[i].lo};
@@ -4495,7 +4879,7 @@ static void gfast_prepare(VkCommandBuffer cb) {
         static int nlog;
         if (st.program->stages[5].code_addr == strtoull(getenv("LARECOMP_LOG_GFAST"), NULL, 16) && nlog++ < 40) {
             LOG("[gfast] cs %llx: %d ranges, %llu KB:", (unsigned long long)st.program->stages[5].code_addr, m, (unsigned long long)(off >> 10));
-            for (int i = 0; i < m; i++) LOG(" %llx+%llx", (unsigned long long)(r[i].lo + HEAP_BASE), (unsigned long long)(r[i].hi - r[i].lo));
+            for (int i = 0; i < m; i++) LOG(" %llx+%llx", (unsigned long long)(r[i].lo + gbase), (unsigned long long)(r[i].hi - r[i].lo));
             LOG("\n");
         }
     }
@@ -4820,9 +5204,19 @@ void vk_exec_reset(void) {
         if (gc[k].buf) { vkDestroyBuffer(g_vk.dev, gc[k].buf, NULL); vkFreeMemory(g_vk.dev, gc[k].mem, NULL); }
         memset(&gc[k], 0, sizeof gc[k]);
     }
+    pthread_mutex_lock(&vimp_lock);
+    for (int i = 0; i < nvimp; i++) {
+        vkDestroyBuffer(g_vk.dev, vimp[i].buf, NULL);
+        vkFreeMemory(g_vk.dev, vimp[i].mem, NULL);
+    }
+    nvimp = 0;
+    pthread_mutex_unlock(&vimp_lock);
     gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
-    if (gc_miss) { memset(gc_miss, 0, sizeof(uint32_t) * GC_MAX); memset(gc_miss + GC_MAX, 0xFF, sizeof(uint32_t) * GC_MAX); }
+    {
+        uint32_t miss_n = (uint32_t)(vamm_mode ? GMEM_VAMM_BUCKETS : GC_MAX);
+        if (gc_miss) { memset(gc_miss, 0, sizeof(uint32_t) * miss_n); memset(gc_miss + miss_n, 0xFF, sizeof(uint32_t) * miss_n); }
+    }
     for (int i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
         if (vc_tab[i].buf) vmaDestroyBuffer(g_vk.vma, vc_tab[i].buf, vc_tab[i].mem);
     memset(vc_tab, 0, sizeof vc_tab);
@@ -4936,6 +5330,21 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     *out = (VkDescriptorImageInfo){smp, view, VK_IMAGE_LAYOUT_GENERAL};
 }
 
+static NvnTexEntry *image_entry(int stage, int slot) {
+    uint64_t h = (slot >= 0 && slot < 8) ? st.img[stage][slot] : 0;
+    uint32_t tic = (uint32_t)(h & 0xFFFFF);
+    if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
+    return &((NvnTexEntry *)st.tpool->entries)[tic];
+}
+
+static void image_info(int stage, int slot, VkDescriptorImageInfo *out) {
+    NvnTexEntry *e = image_entry(stage, slot);
+    VkImageView view = VK_NULL_HANDLE;
+    if (e && e->tex) view = vk_storage_view(naliases ? alias_read(e->tex) : e->tex, &e->view, e->has_view);
+    if (!view) view = vk_dummy_view(TEXTYPE_2D);
+    *out = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+}
+
 // Writes the descriptor set of one stage. gx..gz: compute group counts (driver constants).
 // pre_ii: texture descriptors already resolved by the caller (draw: fragment textures, needed earlier for the
 // viewport decision), or NULL.
@@ -4982,6 +5391,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                 tex_fr[sg][ti][0] = fr[0]; tex_fr[sg][ti][1] = fr[1];
             }
             w[n].pImageInfo = &ii[n];
+        } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b->binding >= 64 && b->binding < 72) {
+            image_info(stage, (int)(b->binding - 64), &ii[n]);
+            w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
             w[n].pBufferInfo = &bi[n];
@@ -4999,7 +5411,8 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
         if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
-            bi[n] = ubo_span(vk_transient_copy(gmap_tab, sizeof gmap_tab, 256), sizeof gmap_tab);
+            size_t gm_sz = vamm_mode ? sizeof gmap_tab : (GMAP_MAX + 1) * 16;
+            bi[n] = ubo_span(vk_transient_copy(gmap_tab, gm_sz, 256), gm_sz);
         } else if (b->binding == 18) {
             for (int t = 0; t < si->ntex && t < 64; t++) {  // scale x, y, content part x, y
                 rs[1 + t][0] = tex_sc[sg][t][0]; rs[1 + t][1] = tex_sc[sg][t][1]; rs[1 + t][2] = tex_fr[sg][t][0]; rs[1 + t][3] = tex_fr[sg][t][1];
@@ -5106,9 +5519,11 @@ static uint64_t cs_content_key(uint64_t code_hash, const uint32_t local[3]) {
 }
 
 static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint64_t addr) {
-    maxwell_gmem_base = HEAP_BASE;
-    maxwell_gmem_size = HEAP_MAX;
-    maxwell_gmem_chunk_shift = gmem_chunk_shift();
+    uint32_t sh = gmem_chunk_shift();
+    maxwell_gmem_vamm = vamm_mode;
+    maxwell_gmem_base = vamm_mode ? ALIAS_BASE : HEAP_BASE;
+    maxwell_gmem_size = vamm_mode ? ALIAS_SIZE : HEAP_MAX;
+    maxwell_gmem_chunk_shift = sh;
     ShaderKey k = {0};
     k.glsl = 1;
     pthread_mutex_lock(&translate_lock);
@@ -5439,12 +5854,18 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         }
         LOG("\n");
     }
+    for (int i = 0; i < 8; i++) {
+        if (!(cp->si->img_mask & (1u << i))) continue;
+        NvnTexEntry *e = image_entry(5, i);
+        if (e && e->tex) { alias_before_write(e->tex, 0, "cs-image"); snapshots_invalidate(e->tex); }
+    }
     if (cp->si->uses_gmem_map) gfast_prepare(cb);
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     if (gc_shift && cp->si->uses_gmem) gmem_chunk_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, GMEM_CHUNK_SET(STAGE_COMPUTE), 1u << STAGE_COMPUTE);
     rec_CmdDispatch(cb, gx, gy, gz);
+    if (cp->si->img_mask) vk_full_barrier(cb);
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5);
     stat_dispatches++;
@@ -5769,6 +6190,20 @@ static void draw_(CmdRec *r, bool indexed) {
     bool equal_tol = dop == VK_COMPARE_OP_EQUAL && tol;
     if (equal_tol) dop = VK_COMPARE_OP_LESS_OR_EQUAL;
     if (ss_need(SS_DOP, ss.dop == dop)) { ss.dop = dop; rec_CmdSetDepthCompareOp(cb, dop); }
+    if (g_vk.depth_bounds) {
+        VkBool32 dbt = (pass_depth && st.db_on) ? VK_TRUE : VK_FALSE;
+        if (ss_need(SS_DBTE, ss.dbte == dbt)) { ss.dbte = dbt; rec_CmdSetDepthBoundsTestEnable(cb, dbt); }
+        if (dbt) {
+            float mn = st.depth_bounds[0], mx = st.depth_bounds[1];
+            if (mn < 0.0f) mn = 0.0f; if (mn > 1.0f) mn = 1.0f;
+            if (mx < 0.0f) mx = 0.0f; if (mx > 1.0f) mx = 1.0f;
+            if (mn > mx) { float t = mn; mn = mx; mx = t; }
+            if (ss_need(SS_DBB, ss.dbb[0] == mn && ss.dbb[1] == mx)) {
+                ss.dbb[0] = mn; ss.dbb[1] = mx;
+                rec_CmdSetDepthBounds(cb, mn, mx);
+            }
+        }
+    }
     bool sten = st.ds[3] && pass_stencil;
     if (ss_need(SS_STEN, ss.sten == (VkBool32)sten)) { ss.sten = sten; rec_CmdSetStencilTestEnable(cb, sten); }
     if (sten) {
@@ -7214,6 +7649,15 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
+        case CMD_SET_DEPTH_BOUNDS:
+            st.db_on = r->x[0] != 0;
+            st.depth_bounds[0] = r->f[0];
+            st.depth_bounds[1] = r->f[1];
+            if (st.db_on) {
+                static int dblog;
+                if (dblog++ < 10) LOG("[nvn] DepthBounds on: %.6f .. %.6f\n", st.depth_bounds[0], st.depth_bounds[1]);
+            }
+            break;
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {
