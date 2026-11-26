@@ -358,9 +358,9 @@ static void ensure_fonts(float scale, bool allow_vk_rebuild) {
 }
 
 #ifdef __APPLE__
-static void init(id<MTLDevice> dev, float scale) {
+static bool init(id<MTLDevice> dev, float scale) {
 #else
-static void init(float scale) {
+static bool init(float scale) {
 #endif
     IMGUI_CHECKVERSION();
     g_ctx = ImGui::CreateContext();
@@ -375,9 +375,15 @@ static void init(float scale) {
 #ifdef __APPLE__
     ImGui_ImplMetal_Init(dev);
 #else
-    vk_imgui_backend_init();
+    if (!vk_imgui_backend_init()) {
+        ImGui::DestroyContext(g_ctx);
+        g_ctx = NULL;
+        g_inited = false;
+        return false;
+    }
 #endif
     g_inited = true;
+    return true;
 }
 
 static void drain_events(ImGuiIO &io) {
@@ -1292,7 +1298,7 @@ extern "C" void menu_prepare_frame(uint32_t target_h, bool loading) {
     float th = target_h > 0 ? (float)target_h : 1080.0f;
     float scale = th / 1080.0f;
     if (scale < 0.45f) scale = 0.45f;
-    if (!g_inited) init(scale);
+    if (!g_inited && !init(scale)) return;
     ImGui::SetCurrentContext(g_ctx);
     ensure_fonts(scale, true);
 }
@@ -1332,7 +1338,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef __APPLE__
     if (!g_inited) init(dev, scale);
 #else
-    if (!g_inited) init(scale);
+    // Wait one frame for menu_prepare_frame() to run vk_imgui_backend_init() / font upload outside vk_frame_begin..end.
+    if (!g_inited) { g_ov_same = 0; return; }
 #endif
     ImGui::SetCurrentContext(g_ctx);
     ensure_fonts(scale, false);

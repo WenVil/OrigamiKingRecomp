@@ -11,6 +11,10 @@ extern "C" {
 // imgui_impl_vulkan.cpp: fixed vertex input draws nothing on this driver while dynamic vertex input is enabled.
 extern "C" int las_imgui_dyn_vertex = 0;
 
+static void vk_imgui_check_result(VkResult err) {
+    if (err != VK_SUCCESS) LOG("[vk] ImGui Vulkan error: %d\n", err);
+}
+
 // Per ImGui context (the start screen and the in-game menu each have one, and the start screen comes back after an
 // in-place reboot while the menu's context lives on): the backend keeps its data in the current context.
 extern "C" bool vk_imgui_backend_init(void) {
@@ -28,6 +32,7 @@ extern "C" bool vk_imgui_backend_init(void) {
     ii.ImageCount = (g_vk.sc_count > 3 ? g_vk.sc_count : 3) + 1;  // vertex buffers rotate per image: cover frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.PipelineCache = g_vk.pcache;
+    ii.CheckVkResultFn = vk_imgui_check_result;
     ii.UseDynamicRendering = true;
     ii.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     ii.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
@@ -39,7 +44,11 @@ extern "C" bool vk_imgui_backend_init(void) {
     // be submitting. Here the recorder is drained first, so the queue is idle.
     if (ok) {
         rec_drain();
-        ImGui_ImplVulkan_CreateFontsTexture();
+        if (!ImGui_ImplVulkan_CreateFontsTexture()) {
+            LOG("[vk] ImGui font upload failed\n");
+            ImGui_ImplVulkan_Shutdown();
+            ok = false;
+        }
     }
     return ok;
 }
@@ -48,7 +57,7 @@ extern "C" void vk_imgui_fonts_rebuild(void) {
     if (!ImGui::GetIO().BackendRendererUserData) return;
     rec_drain();
     vkDeviceWaitIdle(g_vk.dev);
-    ImGui_ImplVulkan_CreateFontsTexture();
+    if (!ImGui_ImplVulkan_CreateFontsTexture()) LOG("[vk] ImGui font rebuild failed\n");
 }
 
 extern "C" void vk_imgui_backend_shutdown(void) {

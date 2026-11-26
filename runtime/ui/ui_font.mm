@@ -329,8 +329,8 @@ static ImFont *add_piece(ImFontAtlas *atlas, const FontPiece &piece, float size_
     cfg.FontDataOwnedByAtlas = true;
     cfg.FontNo = 0;
     cfg.MergeMode = merge_mode;
-    cfg.OversampleH = 2;
-    cfg.OversampleV = 2;
+    cfg.OversampleH = (px < 20.0f) ? 2 : 1;
+    cfg.OversampleV = 1;
     cfg.PixelSnapH = true;
     ImFont *f = atlas->AddFontFromMemoryTTF(copy, (int)piece.bytes.size(), px, &cfg, piece.ranges);
     if (!f) IM_FREE(copy);

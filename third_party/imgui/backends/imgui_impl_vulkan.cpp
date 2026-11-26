@@ -449,15 +449,22 @@ static inline VkDeviceSize AlignBufferSize(VkDeviceSize size, VkDeviceSize align
     return (size + alignment - 1) & ~(alignment - 1);
 }
 
-static void CreateOrResizeBuffer(VkBuffer& buffer, VkDeviceMemory& buffer_memory, VkDeviceSize& buffer_size, VkDeviceSize new_size, VkBufferUsageFlagBits usage)
+static bool CreateOrResizeBuffer(VkBuffer& buffer, VkDeviceMemory& buffer_memory, VkDeviceSize& buffer_size, VkDeviceSize new_size, VkBufferUsageFlagBits usage)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
     VkResult err;
     if (buffer != VK_NULL_HANDLE)
+    {
         vkDestroyBuffer(v->Device, buffer, v->Allocator);
+        buffer = VK_NULL_HANDLE;
+    }
     if (buffer_memory != VK_NULL_HANDLE)
+    {
         vkFreeMemory(v->Device, buffer_memory, v->Allocator);
+        buffer_memory = VK_NULL_HANDLE;
+    }
+    buffer_size = 0;
 
     VkDeviceSize buffer_size_aligned = AlignBufferSize(IM_MAX(v->MinAllocationSize, new_size), bd->BufferMemoryAlignment);
     VkBufferCreateInfo buffer_info = {};
@@ -467,6 +474,8 @@ static void CreateOrResizeBuffer(VkBuffer& buffer, VkDeviceMemory& buffer_memory
     buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     err = vkCreateBuffer(v->Device, &buffer_info, v->Allocator, &buffer);
     check_vk_result(err);
+    if (err != VK_SUCCESS)
+        return false;
 
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(v->Device, buffer, &req);
@@ -475,12 +484,32 @@ static void CreateOrResizeBuffer(VkBuffer& buffer, VkDeviceMemory& buffer_memory
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = req.size;
     alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
-    err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &buffer_memory);
+    if (alloc_info.memoryTypeIndex == 0xFFFFFFFF)
+        alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(0, req.memoryTypeBits);
+    err = (alloc_info.memoryTypeIndex != 0xFFFFFFFF)
+        ? vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &buffer_memory)
+        : VK_ERROR_OUT_OF_HOST_MEMORY;
     check_vk_result(err);
+    if (err != VK_SUCCESS)
+    {
+        vkDestroyBuffer(v->Device, buffer, v->Allocator);
+        buffer = VK_NULL_HANDLE;
+        buffer_memory = VK_NULL_HANDLE;
+        return false;
+    }
 
     err = vkBindBufferMemory(v->Device, buffer, buffer_memory, 0);
     check_vk_result(err);
+    if (err != VK_SUCCESS)
+    {
+        vkDestroyBuffer(v->Device, buffer, v->Allocator);
+        vkFreeMemory(v->Device, buffer_memory, v->Allocator);
+        buffer = VK_NULL_HANDLE;
+        buffer_memory = VK_NULL_HANDLE;
+        return false;
+    }
     buffer_size = buffer_size_aligned;
+    return true;
 }
 
 static void ImGui_ImplVulkan_SetupRenderState(ImDrawData* draw_data, VkPipeline pipeline, VkCommandBuffer command_buffer, ImGui_ImplVulkan_FrameRenderBuffers* rb, int fb_width, int fb_height)
@@ -561,18 +590,27 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
         // Create or resize the vertex/index buffers
         VkDeviceSize vertex_size = AlignBufferSize(draw_data->TotalVtxCount * sizeof(ImDrawVert), bd->BufferMemoryAlignment);
         VkDeviceSize index_size = AlignBufferSize(draw_data->TotalIdxCount * sizeof(ImDrawIdx), bd->BufferMemoryAlignment);
-        if (rb->VertexBuffer == VK_NULL_HANDLE || rb->VertexBufferSize < vertex_size)
-            CreateOrResizeBuffer(rb->VertexBuffer, rb->VertexBufferMemory, rb->VertexBufferSize, vertex_size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        if (rb->IndexBuffer == VK_NULL_HANDLE || rb->IndexBufferSize < index_size)
-            CreateOrResizeBuffer(rb->IndexBuffer, rb->IndexBufferMemory, rb->IndexBufferSize, index_size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        if ((rb->VertexBuffer == VK_NULL_HANDLE || rb->VertexBufferSize < vertex_size) &&
+            !CreateOrResizeBuffer(rb->VertexBuffer, rb->VertexBufferMemory, rb->VertexBufferSize, vertex_size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
+            return;
+        if ((rb->IndexBuffer == VK_NULL_HANDLE || rb->IndexBufferSize < index_size) &&
+            !CreateOrResizeBuffer(rb->IndexBuffer, rb->IndexBufferMemory, rb->IndexBufferSize, index_size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+            return;
 
         // Upload vertex/index data into a single contiguous GPU buffer
         ImDrawVert* vtx_dst = nullptr;
         ImDrawIdx* idx_dst = nullptr;
         VkResult err = vkMapMemory(v->Device, rb->VertexBufferMemory, 0, vertex_size, 0, (void**)&vtx_dst);
         check_vk_result(err);
+        if (err != VK_SUCCESS || !vtx_dst)
+            return;
         err = vkMapMemory(v->Device, rb->IndexBufferMemory, 0, index_size, 0, (void**)&idx_dst);
         check_vk_result(err);
+        if (err != VK_SUCCESS || !idx_dst)
+        {
+            vkUnmapMemory(v->Device, rb->VertexBufferMemory);
+            return;
+        }
         for (int n = 0; n < draw_data->CmdListsCount; n++)
         {
             const ImDrawList* draw_list = draw_data->CmdLists[n];
@@ -652,6 +690,8 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
 
                 // Bind DescriptorSet with font or user texture
                 VkDescriptorSet desc_set = (VkDescriptorSet)pcmd->GetTexID();
+                if (desc_set == VK_NULL_HANDLE)
+                    continue;
                 vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bd->PipelineLayout, 0, 1, &desc_set, 0, nullptr);
 
                 // Draw
@@ -742,16 +782,46 @@ bool ImGui_ImplVulkan_CreateFontsTexture()
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         err = vkCreateImage(v->Device, &info, v->Allocator, &backend_tex->Image);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(v->Device, backend_tex->Image, &req);
         VkMemoryAllocateInfo alloc_info = {};
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
-        alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
-        err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &backend_tex->Memory);
+        err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        static const VkMemoryPropertyFlags font_mem_prefs[] = {
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            0
+        };
+        for (int mi = 0; mi < 3 && err != VK_SUCCESS; mi++)
+        {
+            uint32_t mtype = ImGui_ImplVulkan_MemoryType(font_mem_prefs[mi], req.memoryTypeBits);
+            if (mtype == 0xFFFFFFFF)
+                continue;
+            alloc_info.memoryTypeIndex = mtype;
+            err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &backend_tex->Memory);
+        }
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
         err = vkBindImageMemory(v->Device, backend_tex->Image, backend_tex->Memory, 0);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
     }
 
     // Create the Image View:
@@ -766,14 +836,26 @@ bool ImGui_ImplVulkan_CreateFontsTexture()
         info.subresourceRange.layerCount = 1;
         err = vkCreateImageView(v->Device, &info, v->Allocator, &backend_tex->ImageView);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
     }
 
     // Create the Descriptor Set:
     backend_tex->DescriptorSet = ImGui_ImplVulkan_AddTexture(bd->TexSampler, backend_tex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // Create the Upload Buffer:
-    VkDeviceMemory upload_buffer_memory;
-    VkBuffer upload_buffer;
+    VkDeviceMemory upload_buffer_memory = VK_NULL_HANDLE;
+    VkBuffer upload_buffer = VK_NULL_HANDLE;
+    auto cleanup_upload = [&]() {
+        if (upload_buffer != VK_NULL_HANDLE)
+            vkDestroyBuffer(v->Device, upload_buffer, v->Allocator);
+        if (upload_buffer_memory != VK_NULL_HANDLE)
+            vkFreeMemory(v->Device, upload_buffer_memory, v->Allocator);
+    };
     {
         VkBufferCreateInfo buffer_info = {};
         buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -782,6 +864,13 @@ bool ImGui_ImplVulkan_CreateFontsTexture()
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         err = vkCreateBuffer(v->Device, &buffer_info, v->Allocator, &upload_buffer);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            cleanup_upload();
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(v->Device, upload_buffer, &req);
         bd->BufferMemoryAlignment = (bd->BufferMemoryAlignment > req.alignment) ? bd->BufferMemoryAlignment : req.alignment;
@@ -789,10 +878,26 @@ bool ImGui_ImplVulkan_CreateFontsTexture()
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
         alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
-        err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &upload_buffer_memory);
+        err = (alloc_info.memoryTypeIndex != 0xFFFFFFFF)
+            ? vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &upload_buffer_memory)
+            : VK_ERROR_OUT_OF_HOST_MEMORY;
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            cleanup_upload();
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
         err = vkBindBufferMemory(v->Device, upload_buffer, upload_buffer_memory, 0);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+        {
+            cleanup_upload();
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
     }
 
     // Upload to Buffer:
@@ -800,6 +905,13 @@ bool ImGui_ImplVulkan_CreateFontsTexture()
         char* map = nullptr;
         err = vkMapMemory(v->Device, upload_buffer_memory, 0, upload_size, 0, (void**)(&map));
         check_vk_result(err);
+        if (err != VK_SUCCESS || !map)
+        {
+            cleanup_upload();
+            vkEndCommandBuffer(bd->TexCommandBuffer);
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            return false;
+        }
         memcpy(map, pixels, upload_size);
         VkMappedMemoryRange range[1] = {};
         range[0].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
