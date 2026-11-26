@@ -886,6 +886,68 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
     write_tex_result(c, slot, call, mask, d, RZ, false, false);
 }
 
+// TMML: texture mipmap level query -> x: unclamped lambda (S8.8), y: clamped LOD (U8.8).
+static void emit_tmml(Ctx *c, uint64_t w) {
+    int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8);
+    uint32_t index = (uint32_t)bits(w, 36, 13);
+    int target = (int)bits(w, 29, 2);
+    bool array = bits(w, 28, 1);
+    uint32_t mask = (uint32_t)bits(w, 31, 4);
+    if (array && target == 2) { fail(c, "array lookup on a 3d texture"); return; }
+    int type = target == 0 ? (array ? TEXTYPE_1D_ARRAY : TEXTYPE_1D)
+             : target == 1 ? (array ? TEXTYPE_2D_ARRAY : TEXTYPE_2D)
+             : target == 2 ? TEXTYPE_3D
+                           : (array ? TEXTYPE_CUBE_ARRAY : TEXTYPE_CUBE);
+    int ncoord = target == 0 ? 1 : target == 1 ? 2 : 3;
+    bool shadow = index < 8192 && c->tex_slot[index] ? c->info->tex[c->tex_slot[index] - 1].shadow : false;
+    int slot = tex_slot(c, index, type, shadow, array);
+    int ar = array ? a + 1 : a;
+    if (array && a < RZ) c->reg_used[a] = 1;
+    const char *cs[3];
+    for (int i = 0; i < ncoord; i++) {
+        int rr = (ar + i < RZ) ? ar + i : RZ;
+        cs[i] = F(R(rr));
+    }
+    char coords[256];
+    if (ncoord == 1) {
+        snprintf(coords, sizeof coords, "%s", cs[0]);
+    } else if (ncoord == 2) {
+        if (c->stage != STAGE_VERTEX) {
+            c->uses_rscale = true;
+            snprintf(coords, sizeof coords,
+                     c->glsl ? "uvs(vec2(%s, %s), rscale[%d])" : "uvs(float2(%s, %s), rscale[%d])",
+                     cs[0], cs[1], slot + 1);
+        } else {
+            snprintf(coords, sizeof coords, c->glsl ? "vec2(%s, %s)" : "float2(%s, %s)", cs[0], cs[1]);
+        }
+    } else {
+        snprintf(coords, sizeof coords, c->glsl ? "vec3(%s, %s, %s)" : "float3(%s, %s, %s)", cs[0], cs[1], cs[2]);
+    }
+    if (c->glsl) {
+        if (c->stage == STAGE_FRAGMENT) {
+            sp(&c->body, "    { vec2 tq = textureQueryLod(t%d, %s); "
+                         "uvec4 q = uvec4(uint(int(round(tq.y * 256.0f))), uint(int(round(max(tq.x, 0.0f) * 256.0f))), 0u, 0u);\n",
+               slot, coords);
+        } else {
+            sp(&c->body, "    { uvec4 q = uvec4(0u);\n");
+        }
+    } else if (c->stage == STAGE_FRAGMENT) {
+        sp(&c->body, "    { uint4 q = uint4(uint(int(round(t%d.calculate_unclamped_lod(s%d, %s) * 256.0f))), "
+                     "uint(int(round(max(t%d.calculate_clamped_lod(s%d, %s), 0.0f) * 256.0f))), 0u, 0u);\n",
+           slot, slot, coords, slot, slot, coords);
+    } else {
+        sp(&c->body, "    { uint4 q = uint4(0u);\n");
+    }
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!(mask & (1u << i))) continue;
+        int r = (d >= RZ || d + n >= RZ) ? RZ : d + n;
+        n++;
+        if (r != RZ) { c->reg_used[r] = 1; sp(&c->body, "      r%d = q[%d];\n", r, i); }
+    }
+    sp(&c->body, "    }\n");
+}
+
 // TLD4: texture gather (4 samples of component comp). off_mode: 0 none, 1 aoffi, 2 ptp (4 per-texel offsets in b, b+1).
 static void emit_tld4(Ctx *c, uint64_t w) {
     int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8), b = (int)bits(w, 20, 8);
@@ -1170,6 +1232,8 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         } else {
             fail(c, "txq type %d", qt);
         }
+    } else if (OPM(0xdf58000000000000ull, 0xfff8000000000000ull)) {  // TMML
+        emit_tmml(c, w);
     } else if (OPM(0x5080000000000000ull, 0xfff8000000000000ull)) {  // MUFU
         int fn = (int)bits(w, 20, 4);
         const char *x = NA(F(R(a)), bits(w, 48, 1), bits(w, 46, 1));

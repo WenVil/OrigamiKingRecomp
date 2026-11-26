@@ -42,6 +42,17 @@ void guest_call(Cpu *c, uint64_t address) { assert(!"No decoder events in the fi
 void run_timer_ending_movie(void) {}
 void run_timer_title(void) {}  // (runtime/hle/run_timer.c: the run timer's end)
 void pace_hitch(const char *why) { (void)why; }  // (runtime/nvn/pace.c: a movie opening is a stall)
+static const uint8_t *last_nv12;
+static uint32_t last_nv12_w, last_nv12_h, last_nv12_stride, last_nv12_uv_off;
+bool renderer_upload_nv12(NvnTexture *t, const void *nv12, uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
+    (void)t;
+    last_nv12 = (const uint8_t *)nv12;
+    last_nv12_w = w; last_nv12_h = h; last_nv12_stride = stride; last_nv12_uv_off = uv_off;
+    return true;
+}
+void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride) {
+    (void)t; (void)rgba; (void)w; (void)h; (void)stride;
+}
 
 static void decoder_cleanup(bool reboot) {
     Decoder d = {0};
@@ -161,6 +172,25 @@ int main(int argc, char **argv) {
     assert(!e.fmt && !e.avio && !e.mem_copy && !e.pkt && packets == 0);
     assert(remove(path) == 0);
     for (int i = 0; i < 32; i++) { decoder_cleanup(false); decoder_cleanup(true); }
+    {   // EOS slot in video texture mode (out_size == 0) must fill limited-range black NV12 (Y=16, UV=128), not green 0x00.
+        Decoder d = {0};
+        d.video = true; d.width = 64; d.height = 32; d.stride = 64;
+        uint32_t uv_off = 64u * ((32u + 15u) & ~15u);
+        d.out_cap = uv_off * 3u / 2u;
+        d.out_mem[0] = calloc(1, d.out_cap);
+        assert(d.out_mem[0]);
+        NvnTexture *texp = (NvnTexture *)(uintptr_t)0x1234;
+        MBuffer mb = {.base = (uint64_t)(uintptr_t)&texp, .capacity = 8};
+        uint64_t dobj[2] = {0, (uintptr_t)&d};
+        Cpu dc = {.x = {(uintptr_t)dobj, 0, (uintptr_t)&mb}};
+        last_nv12 = NULL;
+        dec_get_output_buffer(&dc);
+        assert(dc.x[0] == 0 && last_nv12 == d.out_mem[0]);
+        assert(last_nv12_w == 64 && last_nv12_h == 32 && last_nv12_stride == 64 && last_nv12_uv_off == uv_off);
+        for (uint32_t j = 0; j < uv_off; j++) assert(d.out_mem[0][j] == 16);
+        for (uint32_t j = 0; j < (uint32_t)(d.stride * (d.height / 2)); j++) assert(d.out_mem[0][uv_off + j] == 128);
+        free(d.out_mem[0]);
+    }
     movie_reset();
     puts("PASS: extractor source changes/failures and decoder destruction/reboot release packets, frames, queued output, scaler and RGBA");
 }

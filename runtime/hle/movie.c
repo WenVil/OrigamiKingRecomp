@@ -1146,6 +1146,15 @@ static void dec_get_output_buffer(Cpu *c) {
         // texture output mode: the buffer points at the game's NVNtexture; write RGBA into it
         NvnTexture *t = *(NvnTexture **)(uintptr_t)b->base;
         int w = d->width, h = d->height;
+        if (d->out_size[i] == 0 && w > 0 && h > 0 && d->stride > 0) {
+            // EOS leaves out_mem untouched (zeroed on startup, which NV12 decodes to green); fill limited-range black.
+            uint32_t uv_off = (uint32_t)(d->stride * ((h + 15) & ~15));
+            uint32_t uv_len = (uint32_t)(d->stride * (h / 2));
+            if ((uint64_t)uv_off + uv_len <= d->out_cap) {
+                memset(d->out_mem[i], 16, uv_off);
+                memset(d->out_mem[i] + uv_off, 128, uv_len);
+            }
+        }
         // the GPU converts it (renderer_upload_nv12); LARECOMP_MOVIE_CPU_CONVERT=1: swscale + an RGBA upload, as before
         static int gpu = -1;
         if (gpu < 0) gpu = !getenv("LARECOMP_MOVIE_CPU_CONVERT");

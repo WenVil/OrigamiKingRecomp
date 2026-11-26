@@ -209,6 +209,34 @@ static int write_glsl(const char *dir) {
         }
         maxwell_free(s);
     }
+    {   // (fragment, GLSL) TMML (0xdf58): textureQueryLod for 2D, 2D_ARRAY, and CUBE targets (OpImageQueryLod requires Fragment).
+        const Case tmml = {.name = "TMML (textureQueryLod 2D / 2DArray / Cube)",
+                           .insn = {mov32i(5, 0x3f000000u), mov32i(6, 0x3f000000u),
+                                    0xdf58000000000000ull | (8ull << 36) | (2ull << 31) | (1ull << 29) | PT_GUARD | (5ull << 8) | 10,
+                                    0xdf58000000000000ull | (9ull << 36) | (3ull << 31) | (1ull << 29) | (1ull << 28) | PT_GUARD | (4ull << 8) | 12,
+                                    0xdf58000000000000ull | (10ull << 36) | (3ull << 31) | (3ull << 29) | PT_GUARD | (5ull << 8) | 14,
+                                    0}};
+        uint64_t prog[16];
+        int m = program(&tmml, prog);
+        uint8_t buf[256] = {0};
+        buf[0x30 + 0x48] = 0xF;
+        memcpy(buf + 0x80, prog, (size_t)m * 8);
+        ShaderKey key = {0};
+        key.glsl = 1;
+        ShaderInfo *s = maxwell_translate(buf, 0x80 + (size_t)m * 8, STAGE_FRAGMENT, &key);
+        fprintf(names, "%02d_frag %s\n", n + 1, tmml.name);
+        if (!s->msl || !strstr(s->msl, "textureQueryLod(")) {
+            printf("FAIL %s: %s\n", tmml.name, s->msl ? "missing textureQueryLod" : s->error);
+            bad++;
+        } else {
+            snprintf(path, sizeof path, "%s/%02d_frag.frag", dir, n + 1);
+            FILE *f = fopen(path, "w");
+            if (!f) { perror(path); return 2; }
+            fputs(s->msl, f);
+            fclose(f);
+        }
+        maxwell_free(s);
+    }
     fclose(names);
     printf("%d cases x 3 stages written to %s, %d translation failures\n", n, dir, bad);
     return bad != 0;
