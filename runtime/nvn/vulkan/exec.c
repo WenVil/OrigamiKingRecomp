@@ -942,7 +942,7 @@ static struct {
     uint32_t stencil_ref[2], stencil_mask[2], stencil_vmask[2];
     bool prim_restart;
     uint32_t restart_index;
-    bool db_on;
+    bool db_on, depth_clamp;
     float depth_bounds[2];
     uint64_t copy_row_stride, copy_image_stride;
 } st;
@@ -2240,7 +2240,7 @@ typedef struct {
     uint32_t attr_mask;
     uint32_t stride[17], divisor[17], used_streams;
     uint8_t blend[8][8];
-    uint8_t blend_on, a2c, topo_class, poly_fill;
+    uint8_t blend_on, a2c, topo_class, poly_fill, depth_clamp;
     uint32_t write_mask[8];
 } PipeKey;
 
@@ -2263,7 +2263,7 @@ struct PipeMemo {
     int nattrib, nstream;
     VkFormat color[8], depth, stencil;
     uint32_t attrib[16], stream[16][2], rt_fmt[8];
-    uint8_t blend[8][8], blend_on, a2c, cls, poly_fill;
+    uint8_t blend[8][8], blend_on, a2c, cls, poly_fill, depth_clamp;
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
@@ -2298,7 +2298,7 @@ typedef struct {
     uint32_t channel_mask;
     uint8_t blend_on;               // color state blend enables
     const uint8_t (*blend)[8];
-    uint8_t a2c, topo_class, poly_fill;
+    uint8_t a2c, topo_class, poly_fill, depth_clamp;
 } PipeIn;
 
 // vl (optional): the vertex layout, also when the key leaves it out (dynamic vertex input)
@@ -2359,6 +2359,7 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
     k->a2c = in->a2c;
     k->topo_class = in->topo_class;
     k->poly_fill = in->poly_fill;
+    k->depth_clamp = in->depth_clamp ? 1 : 0;
 }
 
 // A pipeline's create info from its key (the structures point into each other and into the key: filled in place)
@@ -2406,6 +2407,7 @@ static void pipe_ci_fill(PipeCI *c, const PipeKey *k) {
                                                      .topology = topo_class_base(k->topo_class)};
     c->vs = (VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     c->rs = (VkPipelineRasterizationStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                     .depthClampEnable = (k->depth_clamp && g_vk.depth_clamp) ? VK_TRUE : VK_FALSE,
                                                      .polygonMode = k->poly_fill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1};
     c->ms = (VkPipelineMultisampleStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                    .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
@@ -5337,11 +5339,19 @@ static NvnTexEntry *image_entry(int stage, int slot) {
     return &((NvnTexEntry *)st.tpool->entries)[tic];
 }
 
-static void image_info(int stage, int slot, VkDescriptorImageInfo *out) {
+static void image_info(int stage, int slot, VkDescriptorImageInfo *out, float sc[2], float fr[2]) {
     NvnTexEntry *e = image_entry(stage, slot);
-    VkImageView view = VK_NULL_HANDLE;
-    if (e && e->tex) view = vk_storage_view(naliases ? alias_read(e->tex) : e->tex, &e->view, e->has_view);
+    NvnTexture *tex = e && e->tex ? (naliases ? alias_read(e->tex) : e->tex) : NULL;
+    VkImageView view = tex ? vk_storage_view(tex, &e->view, e->has_view) : VK_NULL_HANDLE;
     if (!view) view = vk_dummy_view(TEXTYPE_2D);
+    if (sc) {
+        sc[0] = sc[1] = 1;
+        if (tex) renderer_texture_scale(tex, &sc[0], &sc[1]);
+    }
+    if (fr) {
+        fr[0] = fr[1] = 1;
+        if (tex) renderer_texture_fraction(tex, &fr[0], &fr[1]);
+    }
     *out = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
 }
 
@@ -5366,11 +5376,18 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     int n = 0, nd = 0;
     int sg = stage == 1 ? 1 : 0;
     bool lean = cbuf_lean();
-    float rs[66][4];  // ([65]: mirror mode, renderer.m) (lean: only rows 0, 1..ntex and 65 are set and read)
+    float rs[74][4];  // ([65]: mirror mode, renderer.m; [66..73]: storage images) (lean: only rows 0, 1..ntex and 65 are set unless img_mask)
     if (!lean) memset(rs, 0, sizeof rs);
     rs[0][0] = rs[0][1] = 1; rs[0][2] = rs[0][3] = 0;
     if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
     rs[65][0] = g_mirror_w; rs[65][1] = rs[65][2] = rs[65][3] = 0;
+    VkDescriptorImageInfo img_ii[8];
+    if (si->img_mask) {
+        for (int i = 0; i < 8; i++) {
+            rs[66 + i][0] = rs[66 + i][1] = rs[66 + i][2] = rs[66 + i][3] = 1;
+            if (si->img_mask & (1u << i)) image_info(stage, i, &img_ii[i], &rs[66 + i][0], &rs[66 + i][2]);
+        }
+    }
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
@@ -5392,7 +5409,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             }
             w[n].pImageInfo = &ii[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b->binding >= 64 && b->binding < 72) {
-            image_info(stage, (int)(b->binding - 64), &ii[n]);
+            int slot = (int)(b->binding - 64);
+            if (si->img_mask & (1u << slot)) ii[n] = img_ii[slot];
+            else image_info(stage, slot, &ii[n], NULL, NULL);
             w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
@@ -5417,8 +5436,15 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             for (int t = 0; t < si->ntex && t < 64; t++) {  // scale x, y, content part x, y
                 rs[1 + t][0] = tex_sc[sg][t][0]; rs[1 + t][1] = tex_sc[sg][t][1]; rs[1 + t][2] = tex_fr[sg][t][0]; rs[1 + t][3] = tex_fr[sg][t][1];
             }
-            if (lean) bi[n] = ubo_span(rscale_dedupe(sg, (const float (*)[4])rs, si->ntex < 64 ? si->ntex : 64), sizeof rs);
-            else bi[n] = ubo_span(copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256), sizeof rs);
+            if (lean && !si->img_mask) {
+                bi[n] = ubo_span(rscale_dedupe(sg, (const float (*)[4])rs, si->ntex < 64 ? si->ntex : 64), 66 * 16);
+            } else {
+                size_t rs_sz = si->img_mask ? sizeof rs : 66 * 16;
+                if (lean && si->img_mask) {
+                    for (int t = si->ntex; t < 64; t++) memset(rs[1 + t], 0, 16);
+                }
+                bi[n] = ubo_span(copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, rs_sz, 256), rs_sz);
+            }
         } else {
             float zero[RECOLOUR_TINT_FLOATS] = {0};
             bi[n] = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, sizeof zero, 256), sizeof zero);
@@ -5637,7 +5663,7 @@ static void prep_pipeline(void *arg) {
         if (asp & VK_IMAGE_ASPECT_STENCIL_BIT) stencil = b;
     }
     const PipeIn in = {r->attrib, r->nattrib, r->stream, r->nstream, r->color, r->channel_mask, r->blend_on, r->blend,
-                       r->a2c, r->topo, r->poly_fill};
+                       r->a2c, r->topo, r->poly_fill, 0};
     pipe_key_fill(&a->pp->k, pr, &in, color, ncolor, depth, stencil, r->samples ? r->samples : 1, NULL);
     uint64_t ph = hash_words(0xcbf29ce484222325ull, &a->pp->k, sizeof a->pp->k);
     if (!ph) ph = 1;
@@ -5978,6 +6004,7 @@ static int pk_diff(const PipeKey *a, const PipeKey *b, char *out, size_t n) {
     PKD(a->a2c != b->a2c, " a2c %u/%u;", a->a2c, b->a2c);
     PKD(a->topo_class != b->topo_class, " topo %u/%u;", a->topo_class, b->topo_class);
     PKD(a->poly_fill != b->poly_fill, " fill %u/%u;", a->poly_fill, b->poly_fill);
+    PKD(a->depth_clamp != b->depth_clamp, " depth_clamp %u/%u;", a->depth_clamp, b->depth_clamp);
     if (!d && memcmp(a, b, sizeof *a)) {  // (no field differs: other bytes - padding)
         const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
         for (size_t i = 0; i < sizeof *a; i++) PKD(x[i] != y[i], " byte %zu %02x/%02x;", i, x[i], y[i]);
@@ -6100,7 +6127,8 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t rt_fmt[8] = {0};
     for (int i = 0; i < st.rt.ncolor && i < 8; i++) rt_fmt[i] = st.rt.color[i] ? st.rt.color[i]->format : 0;
     const PipeIn in = {st.attrib, st.nattrib, (const uint32_t (*)[2])st.stream, st.nstream, rt_fmt, st.channel_mask,
-                       st.color_state[0], (const uint8_t (*)[8])st.blend, st.ms[0xC] != 0, cls, st.poly[2] != 1};
+                       st.color_state[0], (const uint8_t (*)[8])st.blend, st.ms[0xC] != 0, cls, st.poly[2] != 1,
+                       st.depth_clamp ? 1 : 0};
     bool memo_on = key_memo_on();
     if (memo_on && !pr->pmemo) pr->pmemo = calloc(1, sizeof *pr->pmemo);
     struct PipeMemo *pm = memo_on ? pr->pmemo : NULL;
@@ -6113,6 +6141,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (pm && pm->pp && pm->gen == key_gen && pm->ncolor == pass_ncolor && pm->samples == pass_samples && pm->depth == pass_depth &&
         pm->stencil == pass_stencil && pm->nattrib == st.nattrib && pm->nstream == st.nstream && pm->channel_mask == in.channel_mask &&
         pm->blend_on == in.blend_on && pm->a2c == in.a2c && pm->cls == in.topo_class && pm->poly_fill == in.poly_fill &&
+        pm->depth_clamp == in.depth_clamp &&
         !memcmp(pm->color, pass_color, npc * sizeof pass_color[0]) && !memcmp(pm->rt_fmt, rt_fmt, sizeof rt_fmt) &&
         !memcmp(pm->attrib, st.attrib, (size_t)nat * 4) && !memcmp(pm->stream, st.stream, (size_t)nst * 8) &&
         !memcmp(pm->blend, st.blend, sizeof pm->blend)) {
@@ -6152,7 +6181,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (pm) {
             pm->gen = key_gen; pm->ncolor = pass_ncolor; pm->samples = pass_samples; pm->depth = pass_depth; pm->stencil = pass_stencil;
             pm->nattrib = st.nattrib; pm->nstream = st.nstream; pm->channel_mask = in.channel_mask; pm->blend_on = in.blend_on;
-            pm->a2c = in.a2c; pm->cls = in.topo_class; pm->poly_fill = in.poly_fill;
+            pm->a2c = in.a2c; pm->cls = in.topo_class; pm->poly_fill = in.poly_fill; pm->depth_clamp = in.depth_clamp;
             memcpy(pm->color, pass_color, sizeof pm->color); memcpy(pm->rt_fmt, rt_fmt, sizeof pm->rt_fmt);
             memcpy(pm->attrib, st.attrib, sizeof pm->attrib); memcpy(pm->stream, st.stream, sizeof pm->stream);
             memcpy(pm->blend, st.blend, sizeof pm->blend);
@@ -7658,6 +7687,12 @@ static void exec_list(uint64_t handle, int depth) {
                 if (dblog++ < 10) LOG("[nvn] DepthBounds on: %.6f .. %.6f\n", st.depth_bounds[0], st.depth_bounds[1]);
             }
             break;
+        case CMD_SET_DEPTH_CLAMP: {
+            static int dclog;
+            st.depth_clamp = r->x[0] != 0;
+            if (st.depth_clamp && !dclog++) LOG("[nvn] DepthClamp enabled (hw=%d)\n", g_vk.depth_clamp);
+            break;
+        }
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {

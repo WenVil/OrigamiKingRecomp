@@ -527,6 +527,8 @@ static void create_device(void) {
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
+    g_vk.depth_clamp = h->depthClamp;
+    if (!h->depthClamp) LOG("[vk] warning: depthClamp not supported\n");
     b->depthBounds = h->depthBounds;
     g_vk.depth_bounds = h->depthBounds;
     b->largePoints = h->largePoints;

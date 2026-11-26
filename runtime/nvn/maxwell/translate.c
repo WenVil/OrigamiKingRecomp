@@ -1904,8 +1904,18 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             }
             sp(&c->body, "    }\n");
         }
-    } else if (OPM(0xec00000000000000ull, 0xfff8000000000000ull)) {  // ATOMS.ADD (U32)
-        if (c->stage != STAGE_COMPUTE) {
+    } else if (OPM(0xec00000000000000ull, 0xff00000000000000ull)) {  // ATOMS (U32)
+        int op = (int)bits(w, 52, 4), ty = (int)bits(w, 50, 2);
+        static const char *const glsl_op[9] = {
+            "atomicAdd", "atomicMin", "atomicMax", NULL, NULL, "atomicAnd", "atomicOr", "atomicXor", "atomicExchange"
+        };
+        static const char *const msl_op[9] = {
+            "atomic_fetch_add_explicit", "atomic_fetch_min_explicit", "atomic_fetch_max_explicit", NULL, NULL,
+            "atomic_fetch_and_explicit", "atomic_fetch_or_explicit", "atomic_fetch_xor_explicit", "atomic_exchange_explicit"
+        };
+        if (ty != 0 || op > 8 || !glsl_op[op]) {
+            fail(c, "atoms op %d ty %d", op, ty);
+        } else if (c->stage != STAGE_COMPUTE) {
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "    r%d = 0u;\n", d); }
         } else {
             c->uses_shared = true;
@@ -1915,10 +1925,10 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             if (a == RZ) sprintf(addr, "%du", (uint32_t)off);
             else sprintf(addr, "(%s + %du)", R(a), (uint32_t)off);
             if (c->glsl) {
-                sp(&c->body, "    { uint prev = atomicAdd(smem[(%s >> 2) & %du], %s);\n", addr, SMEM_WORDS - 1, R(b));
+                sp(&c->body, "    { uint prev = %s(smem[(%s >> 2) & %du], %s);\n", glsl_op[op], addr, SMEM_WORDS - 1, R(b));
             } else {
-                sp(&c->body, "    { uint prev = atomic_fetch_add_explicit((threadgroup atomic_uint *)&smem[(%s >> 2) & %du], %s, memory_order_relaxed);\n",
-                   addr, SMEM_WORDS - 1, R(b));
+                sp(&c->body, "    { uint prev = %s((threadgroup atomic_uint *)&smem[(%s >> 2) & %du], %s, memory_order_relaxed);\n",
+                   msl_op[op], addr, SMEM_WORDS - 1, R(b));
             }
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = prev;\n", d); }
             sp(&c->body, "    }\n");
@@ -1930,6 +1940,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         if (!c->glsl || c->stage != STAGE_COMPUTE || dim != 3) {
             fail(c, "sust dim %d", dim);
         } else if (c->info->img_mask) {
+            c->uses_rscale = true;
             const char *rs = R(r_surf);
             const char *cx = R(a), *cy = (a + 1 < RZ) ? R(a + 1) : "0u";
             const char *v0 = (mask & 1) && d < RZ ? F(R(d)) : "0.0f";
@@ -1941,7 +1952,20 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             bool first = true;
             for (int i = 0; i < 8; i++) {
                 if (!(c->info->img_mask & (1u << i))) continue;
-                sp(&c->body, "      %sif (si_ == 0x%08xu) imageStore(img%d, sc_, sv_);\n", first ? "" : "else ", 0x80000000u | (uint32_t)i, i);
+                sp(&c->body,
+                   "      %sif (si_ == 0x%08xu) {\n"
+                   "        vec2 ss_ = rscale[%d].xy;\n"
+                   "        if (ss_.x == 1.0f && ss_.y == 1.0f) imageStore(img%d, sc_, sv_);\n"
+                   "        else if (ss_.x <= 1.0f && ss_.y <= 1.0f) imageStore(img%d, ivec2(floor((vec2(sc_) + 0.5f) * ss_)), sv_);\n"
+                   "        else if (sc_.x >= 0 && sc_.y >= 0) {\n"
+                   "          ivec2 p0_ = ivec2(floor(vec2(sc_) * ss_));\n"
+                   "          ivec2 p1_ = max(p0_ + 1, ivec2(floor(vec2(sc_ + 1) * ss_)));\n"
+                   "          for (int py_ = p0_.y; py_ < p1_.y; py_++)\n"
+                   "            for (int px_ = p0_.x; px_ < p1_.x; px_++)\n"
+                   "              imageStore(img%d, ivec2(px_, py_), sv_);\n"
+                   "        }\n"
+                   "      }\n",
+                   first ? "" : "else ", 0x80000000u | (uint32_t)i, 66 + i, i, i, i);
                 first = false;
             }
             sp(&c->body, "    }\n");
@@ -2411,7 +2435,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     if (c->uses_rscale && stage != STAGE_VERTEX) {
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
-           key && key->flip_x ? 66 : 65);  // ([65]: mirror mode's render target width)
+           (stage == STAGE_COMPUTE && info->img_mask) ? 74 : (key && key->flip_x) ? 66 : 65);  // ([65]: mirror mode width; [66..73]: storage images)
         info->uses_rscale = true;
     }
     bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
