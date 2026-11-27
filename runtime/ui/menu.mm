@@ -583,6 +583,12 @@ static void tab_display_v13(float scale) {
         vk_request_swapchain_recreate();
         settings_save();
     }
+    const char *fps_opts[2] = {ui_tr(STR_FPS_30), ui_tr(STR_FPS_60)};
+    if (opt_choice(ui_tr(STR_OPT_FPS_MODE), &g_settings.fps_mode, fps_opts, 2, FPS_30,
+                   ui_tr(STR_OPT_FPS_MODE_DESC), false)) {
+        ok_fps_sync_state(false);
+        settings_save();
+    }
 
     opt_section(ui_tr(STR_SEC_RENDER_SCALE));
     {

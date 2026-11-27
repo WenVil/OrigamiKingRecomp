@@ -130,6 +130,7 @@ void dispatch_init(void) {  // (after gamelib_load)
         uint64_t nsub = *g->subsdk0_count;
         tables[ntables++] = (FnTable){g->subsdk0_addrs, g->subsdk0_fns, nsub, g->subsdk0_addrs[0], g->subsdk0_addrs[nsub - 1]};
     }
+    ok_fps_install_hooks();
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {

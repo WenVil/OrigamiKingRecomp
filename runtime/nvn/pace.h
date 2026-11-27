@@ -15,3 +15,4 @@ void pace_hitch(const char *why);
 // steps): the 30 fps hold and its backoff start over, and 60 gets a fresh try (pace.c)
 void pace_settings_changed(const char *what);
 void pace_set_present_interval(int interval);
+void ok_fps_sync_state(bool from_present);

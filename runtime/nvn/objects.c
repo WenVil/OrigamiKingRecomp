@@ -829,6 +829,7 @@ NVN(nvnQueuePresentTexture) {
     int i = (int)A(2);
     pace_set_present_interval(w->interval);
     if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
+    ok_fps_sync_state(true);
 }
 
 // ================================================================== small state objects

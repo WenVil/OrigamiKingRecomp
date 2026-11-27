@@ -71,6 +71,7 @@ Settings g_settings = {
     .output_res = OUT_RES_AUTO,
     .aspect_mode = ASPECT_MODE_LOCK_16_9,
     .vsync_mode = VSYNC_MAILBOX,
+    .fps_mode = FPS_30,
     .hud_mode = HUD_OFF,
     .mute_unfocused = false,
     .audio_channels = AUDIO_CH_AUTO,
@@ -229,6 +230,7 @@ static const char *const k_window_modes[] = {"windowed", "borderless", "exclusiv
 static const char *const k_output_res[] = {"auto", "720p", "1080p", "1440p", "4k"};
 static const char *const k_aspect_modes[] = {"16:9", "stretch"};
 static const char *const k_vsync_modes[] = {"mailbox", "fifo", "immediate"};
+static const char *const k_fps_modes[] = {"30fps", "60fps"};
 static const char *const k_hud_modes[] = {"off", "fps", "detailed"};
 static const char *const k_audio_channels[] = {"auto", "stereo", "5.1"};
 static const char *const k_pad_layouts[] = {"nintendo", "xbox"};
@@ -321,6 +323,11 @@ void settings_load(void) {
         else if (!strcmp(key, "output_res")) g_settings.output_res = parse_choice(val, k_output_res, 5, OUT_RES_AUTO);
         else if (!strcmp(key, "aspect_mode")) g_settings.aspect_mode = parse_choice(val, k_aspect_modes, 2, ASPECT_MODE_LOCK_16_9);
         else if (!strcmp(key, "vsync_mode")) g_settings.vsync_mode = parse_choice(val, k_vsync_modes, 3, VSYNC_MAILBOX);
+        else if (!strcmp(key, "fps_mode")) {
+            g_settings.fps_mode = (!strcmp(val, "60fps") || !strcmp(val, "60")) ? FPS_60 :
+                                  (!strcmp(val, "30fps") || !strcmp(val, "30")) ? FPS_30 :
+                                  parse_choice(val, k_fps_modes, 2, FPS_30);
+        }
         else if (!strcmp(key, "hud_mode")) { g_settings.hud_mode = parse_choice(val, k_hud_modes, 3, HUD_OFF); seen_hud_mode = true; }
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
@@ -459,6 +466,7 @@ void settings_save(void) {
     fprintf(f, "output_res = %s\n", k_output_res[clamp_int(g_settings.output_res, 0, 4)]);
     fprintf(f, "aspect_mode = %s\n", k_aspect_modes[clamp_int(g_settings.aspect_mode, 0, 1)]);
     fprintf(f, "vsync_mode = %s\n", k_vsync_modes[clamp_int(g_settings.vsync_mode, 0, 2)]);
+    fprintf(f, "fps_mode = %s\n", k_fps_modes[clamp_int(g_settings.fps_mode, 0, 1)]);
     fprintf(f, "hud_mode = %s\n", k_hud_modes[clamp_int(g_settings.hud_mode, 0, 2)]);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
     fprintf(f, "reverb = %d\n", g_settings.reverb);

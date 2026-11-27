@@ -226,6 +226,29 @@
       }
     },
     {
+      "id": "fps_mode",
+      "label": "Frame rate limit",
+      "group": "Display",
+      "help": "Native 30 FPS or experimental 60 FPS (live hot-toggle; automatically falls back to 30 FPS during .webm movies).",
+      "choices": [
+        {
+          "label": "30 FPS (Native · Default)",
+          "set": {
+            "fps_mode": "30fps"
+          }
+        },
+        {
+          "label": "60 FPS (Experimental)",
+          "set": {
+            "fps_mode": "60fps"
+          }
+        }
+      ],
+      "defaults": {
+        "fps_mode": "30fps"
+      }
+    },
+    {
       "id": "resolution",
       "label": "Internal resolution",
       "group": "Display",

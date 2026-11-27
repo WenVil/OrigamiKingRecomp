@@ -11,8 +11,14 @@
 
 static const GameAddrs ga_default = {0};
 
+static const GameAddrs ga_v_ok_101 = {
+#define GA_ADDR(name, value) .name = (value),
+#include "game_addresses/runtime_v_ok_101.h"
+#undef GA_ADDR
+};
+
 static const GameVersion versions[] = {
-#define GA_VERSION(key, label, build_id) {#key, label, build_id, &ga_default},
+#define GA_VERSION(key, label, build_id) {#key, label, build_id, &ga_##key},
 #define GA_RELEASE(key, label, npdm_sha256)
 #include "game_addresses/versions.h"
 #undef GA_VERSION

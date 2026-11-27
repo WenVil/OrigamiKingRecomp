@@ -843,8 +843,14 @@ typedef struct {
     bool eos_pending;
     int64_t eos_time;
     bool stopped;  // Stop / destroyed: no more events (see dec_stop)
+    bool video_counted;
     pthread_mutex_t lock;
 } Decoder;
+
+static int g_movie_video_active;
+bool movie_is_video_playing(void) {
+    return __atomic_load_n(&g_movie_video_active, __ATOMIC_ACQUIRE) > 0;
+}
 
 // Input / output buffers live in the HLE heap, which only a reboot frees: buffers of destroyed decoders are kept
 // for the next movie (the title's attract loop replays the opening, ~37 MB of buffers per showing).
@@ -944,6 +950,10 @@ static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
     pthread_mutex_lock(&d->lock);
     d->stopped = false;
+    if (d->video && !d->video_counted) {
+        d->video_counted = true;
+        __atomic_add_fetch(&g_movie_video_active, 1, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&d->lock);
     dec_signal(c, d, 0);  // all input buffers are free
     c->x[0] = 0;
@@ -961,6 +971,10 @@ static void dec_stop(Cpu *c) {
     pthread_mutex_lock(&d->lock);
     if (!d->stopped) {
         d->stopped = true;
+        if (d->video_counted) {
+            d->video_counted = false;
+            __atomic_sub_fetch(&g_movie_video_active, 1, __ATOMIC_RELEASE);
+        }
         LOG("[movie] decoder %s stopped\n", d->video ? "video" : "audio");
         uint64_t saved[8];
         memcpy(saved, c->x, sizeof saved);
@@ -1240,6 +1254,7 @@ RT_ON_RESET(movie_reset) {
     g_ex_vt = g_dec_vt = 0;
     g_nbuf_pool = 0;  // (the HLE heap starts over)
     g_skip_held = false, g_skip_pressed_at = 0;
+    __atomic_store_n(&g_movie_video_active, 0, __ATOMIC_RELEASE);
 }
 
 static void dec_get_counts(Cpu *c) {  // slot 14: GetOutputBufferSize (capacity, alignment)

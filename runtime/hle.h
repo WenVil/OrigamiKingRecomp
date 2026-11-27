@@ -45,3 +45,10 @@ typedef void (*ResetFn)(void);
 
 #define RES_OK 0u
 #define MAKE_RESULT(module, desc) ((uint32_t)(module) | ((uint32_t)(desc) << 9))
+
+// Origami King 30/60 FPS hot-toggle & movie fallback hooks
+bool movie_is_video_playing(void);
+void ok_fps_install_hooks(void);
+bool ok_fps_want_60(void);
+void ok_fps_sync_state(bool from_present);
+float ok_fps_compute_base_step(int64_t elapsed_ns, int32_t max_steps, bool use_60);

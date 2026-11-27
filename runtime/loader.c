@@ -7,6 +7,17 @@
 Module g_modules[4];
 int g_nmodules;
 
+typedef struct { const char *name; uint64_t hash; uint64_t addr; } SymHashEntry;
+static SymHashEntry *g_sym_map;
+static size_t g_sym_map_mask;
+
+static uint64_t sym_hash(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        h = (h ^ *p) * 1099511628211ull;
+    return h ? h : 1;
+}
+
 enum { DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
        DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27, DT_FINI_ARRAYSZ = 28 };
 enum { R_ABS64 = 257, R_GLOB_DAT = 1025, R_JUMP_SLOT = 1026, R_RELATIVE = 1027 };
@@ -105,7 +116,57 @@ static Module *find_module(const char *name) {
     return NULL;
 }
 
+static void sym_map_insert(const char *name, uint64_t addr) {
+    if (!name || !*name || !g_sym_map) return;
+    uint64_t h = sym_hash(name);
+    size_t idx = (size_t)h & g_sym_map_mask;
+    for (;;) {
+        SymHashEntry *e = &g_sym_map[idx];
+        if (!e->name) { e->name = name; e->hash = h; e->addr = addr; return; }
+        if (e->hash == h && !strcmp(e->name, name)) return;  // higher-priority match wins
+        idx = (idx + 1) & g_sym_map_mask;
+    }
+}
+
+static void sym_map_build(void) {
+    free(g_sym_map);
+    g_sym_map = NULL;
+    g_sym_map_mask = 0;
+    uint64_t total = 0;
+    for (int i = 0; i < g_nmodules; i++) total += g_modules[i].nsyms;
+    size_t cap = 1024;
+    while (cap < total * 2 + 1024) cap <<= 1;
+    g_sym_map = calloc(cap, sizeof *g_sym_map);
+    if (!g_sym_map) return;
+    g_sym_map_mask = cap - 1;
+    static const char *order[] = {"main", "subsdk0", "sdk"};
+    for (int pass = 0; pass < 3; pass++) {
+        for (int oi = 0; oi < 3; oi++) {
+            Module *m = find_module(order[oi]);
+            if (!m) continue;
+            for (uint64_t i = 1; i < m->nsyms; i++) {
+                Elf64Sym *s = sym(m, i);
+                if (!s->shndx) continue;
+                uint8_t bind = s->info >> 4, vis = s->other & 3;
+                if (pass == 0 && !(bind == 1 && vis == 0)) continue;
+                if (pass == 1 && !(bind == 2 && vis == 0)) continue;
+                sym_map_insert(symname(m, s), m->base + s->value);
+            }
+        }
+    }
+}
+
 uint64_t loader_find_symbol(const char *name) {
+    if (g_sym_map) {
+        uint64_t h = sym_hash(name);
+        size_t idx = (size_t)h & g_sym_map_mask;
+        for (;;) {
+            const SymHashEntry *e = &g_sym_map[idx];
+            if (!e->name) return 0;
+            if (e->hash == h && !strcmp(e->name, name)) return e->addr;
+            idx = (idx + 1) & g_sym_map_mask;
+        }
+    }
     static const char *order[] = {"main", "subsdk0", "sdk"};
     // Pass 1: STB_GLOBAL (bind == 1) with STV_DEFAULT (vis == 0)
     for (int oi = 0; oi < 3; oi++) {
@@ -256,5 +317,6 @@ void loader_load(const char *exefs) {
         m->name = mods[i].name;
         load_nso(m, path, mods[i].base);
     }
+    sym_map_build();
     for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
 }

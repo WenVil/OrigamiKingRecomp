@@ -9,6 +9,7 @@ enum { WIN_WINDOWED = 0, WIN_BORDERLESS = 1, WIN_EXCLUSIVE = 2 };
 enum { OUT_RES_AUTO = 0, OUT_RES_720P = 1, OUT_RES_1080P = 2, OUT_RES_1440P = 3, OUT_RES_4K = 4 };
 enum { ASPECT_MODE_LOCK_16_9 = 0, ASPECT_MODE_STRETCH = 1 };
 enum { VSYNC_MAILBOX = 0, VSYNC_FIFO = 1, VSYNC_IMMEDIATE = 2 };
+enum { FPS_30 = 0, FPS_60 = 1 };
 enum { HUD_OFF = 0, HUD_FPS = 1, HUD_DETAILED = 2 };
 enum { AUDIO_CH_AUTO = 0, AUDIO_CH_STEREO = 1, AUDIO_CH_5_1 = 2 };
 enum { PAD_LAYOUT_NINTENDO = 0, PAD_LAYOUT_XBOX = 1 };
@@ -110,6 +111,7 @@ typedef struct {
     int output_res;          // OUT_RES_* (0=auto, 1=720p, 2=1080p, 3=1440p, 4=4k)
     int aspect_mode;         // ASPECT_MODE_* (0=lock 16:9, 1=stretch)
     int vsync_mode;          // VSYNC_* (0=mailbox, 1=fifo, 2=immediate)
+    int fps_mode;            // FPS_* (0=30fps native stable default, 1=60fps experimental)
     int hud_mode;            // HUD_* (0=off, 1=fps, 2=detailed)
     bool mute_unfocused;     // mute audio while the window is not focused
     int audio_channels;      // AUDIO_CH_* (0=auto, 1=stereo, 2=5.1)
