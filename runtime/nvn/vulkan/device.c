@@ -624,25 +624,30 @@ void vk_pipeline_cache_save(void) {
 static _Atomic bool g_want_swapchain_recreate;
 void vk_request_swapchain_recreate(void) { atomic_store_explicit(&g_want_swapchain_recreate, true, memory_order_release); }
 
+static VkPresentModeKHR cur_sc_present_mode = VK_PRESENT_MODE_MAX_ENUM_KHR;
+
 static VkPresentModeKHR present_mode(void) {
-    // Priority: LARECOMP_VK_PRESENT env > speed_mult>1 (IMMEDIATE) > g_settings.vsync_mode (Mailbox/FIFO/Immediate).
+    // Priority: LARECOMP_VK_PRESENT env > speed_mult>1 (keep MAILBOX if active, else IMMEDIATE) > g_settings.vsync_mode.
     const char *e = getenv("LARECOMP_VK_PRESENT");
     bool accel = rt_speed_mult() > 1;
-    VkPresentModeKHR want;
-    if (e && *e) {
-        want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
-             : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
-    } else if (accel) {
-        want = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    } else {
-        want = g_settings.vsync_mode == VSYNC_FIFO ? VK_PRESENT_MODE_FIFO_KHR
-             : g_settings.vsync_mode == VSYNC_IMMEDIATE ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
-    }
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, NULL);
     VkPresentModeKHR m[16];
     if (n > 16) n = 16;
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_vk.phys, g_vk.surface, &n, m);
+    bool has_mailbox = false;
+    for (uint32_t i = 0; i < n; i++) if (m[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = true;
+    VkPresentModeKHR want;
+    if (e && *e) {
+        want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
+             : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    } else if (accel) {
+        bool keep_mailbox = (g_settings.vsync_mode == VSYNC_MAILBOX || cur_sc_present_mode == VK_PRESENT_MODE_MAILBOX_KHR) && has_mailbox;
+        want = keep_mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    } else {
+        want = g_settings.vsync_mode == VSYNC_FIFO ? VK_PRESENT_MODE_FIFO_KHR
+             : g_settings.vsync_mode == VSYNC_IMMEDIATE ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) return want;
     if (want == VK_PRESENT_MODE_MAILBOX_KHR) {
         static bool warned;
@@ -668,8 +673,9 @@ static void create_swapchain(void) {
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
     // Accelerated runs render faster than the compositor takes images: more window images keep acquire from waiting
-    // on the previous frames (with three, an accelerated run sat at ~230 fps instead of the ~300 it asked for).
-    uint32_t count = caps.minImageCount + (rt_speed_mult() > 1 ? 3 : 1);
+    // on the previous frames when using IMMEDIATE mode.
+    VkPresentModeKHR pm = present_mode();
+    uint32_t count = caps.minImageCount + (pm == VK_PRESENT_MODE_IMMEDIATE_KHR ? 3 : 1);
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     VkSwapchainKHR old = g_vk.swapchain;
@@ -678,9 +684,10 @@ static void create_swapchain(void) {
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = present_mode(), .clipped = VK_TRUE,
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pm, .clipped = VK_TRUE,
         .oldSwapchain = old};
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    cur_sc_present_mode = pm;
     static const char *const modes[] = {"immediate", "mailbox", "fifo", "fifo-relaxed"};
     LOG("[vk] swapchain %ux%u, %u images, %s\n", ext.width, ext.height, count,
         ci.presentMode < 4 ? modes[ci.presentMode] : "other present mode");
@@ -760,7 +767,7 @@ bool vk_frame_begin(const float clear[4]) {
     WAITING(rec_wait_presents(rec_presents_queued()));
     static int last_vsync = -1, last_accel = -1;
     int cur_vsync = g_settings.vsync_mode, cur_accel = rt_speed_mult() > 1;
-    bool vsync_changed = last_vsync >= 0 && (cur_vsync != last_vsync || cur_accel != last_accel);
+    bool vsync_changed = last_vsync >= 0 && (cur_vsync != last_vsync || (cur_accel != last_accel && present_mode() != cur_sc_present_mode));
     last_vsync = cur_vsync, last_accel = cur_accel;
     if (atomic_exchange_explicit(&g_want_swapchain_recreate, false, memory_order_acq_rel) || vsync_changed || rec_present_recreate())
         recreate_swapchain();

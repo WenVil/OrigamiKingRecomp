@@ -76,13 +76,17 @@
 #define PACE_GRACE_NS 1000000000ull
 extern __thread uint64_t g_blocked_ns;  // kernel.c: this thread's time blocked in waits / sleeps
 static bool is_zelda_game(void) {
-#ifdef PACE_TEST
+#ifdef PACE_INTERVAL_TEST
+    return false;
+#elif defined(PACE_TEST)
     return true;
 #else
     return game_is_zelda();
 #endif
 }
-#ifdef PACE_TEST
+#ifdef PACE_INTERVAL_TEST
+extern uint64_t rt_speed_mult(void);
+#elif defined(PACE_TEST)
 #define rt_speed_mult() 1ull
 #endif
 
@@ -248,7 +252,7 @@ static void pace_interval_cadence(bool pace_on) {
     uint64_t period = (1000000000ull * (uint64_t)interval + 30ull) / 60ull;
     uint64_t now = plat_now_ns();
     uint64_t target = __atomic_load_n(&g_next_present_ns, __ATOMIC_RELAXED);
-    if (!target || now >= target + period) target = now;
+    if (!target || now >= target + period || target > now + period * 2ull) target = now;
     if (now < target) {
         plat_sleep_until_ns(target);
         g_blocked_ns += plat_now_ns() - now;

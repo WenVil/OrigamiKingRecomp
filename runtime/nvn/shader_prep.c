@@ -1,4 +1,5 @@
 // Shader variant records, the recorder and first-visit counts (see shader_prep.h).
+#include <ctype.h>
 #include <dirent.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <zstd.h>
 
 #include "nvn.h"
 #include "../game_addresses.h"
@@ -283,9 +285,24 @@ void shader_first_visit(const char *what, uint64_t a, uint64_t b, uint64_t id) {
 typedef struct { uint64_t hash; uint32_t file, off, size, const_offset, const_size; } IdxEnt;
 static IdxEnt *idx_tab;
 static size_t idx_cap, idx_n;
-typedef struct { char *path; uint8_t *mem; } IdxSrc;  // a game file, or (the main module's read-only data) memory
+typedef struct { uint64_t hash; uint32_t local[3]; } IdxCs;
+static IdxCs *idx_cs;
+static size_t idx_cs_n, idx_cs_cap;
+typedef struct { char *path; uint8_t *mem; size_t mem_sz; bool is_zst; } IdxSrc;  // a game file, or (main NSO) memory
 static IdxSrc *idx_files;
-static int idx_nfiles;
+static int idx_nfiles, idx_zst_files;
+
+static void idx_cs_add(uint64_t h, uint32_t l0, uint32_t l1, uint32_t l2) {
+    if (!h) return;
+    for (size_t i = 0; i < idx_cs_n; i++)
+        if (idx_cs[i].hash == h && idx_cs[i].local[0] == l0 && idx_cs[i].local[1] == l1 && idx_cs[i].local[2] == l2)
+            return;
+    if (idx_cs_n == idx_cs_cap) {
+        idx_cs_cap = idx_cs_cap ? idx_cs_cap * 2 : 128;
+        idx_cs = realloc(idx_cs, idx_cs_cap * sizeof *idx_cs);
+    }
+    idx_cs[idx_cs_n++] = (IdxCs){h, {l0, l1, l2}};
+}
 
 static void idx_add(uint64_t h, uint32_t file, uint32_t off, uint32_t size, uint32_t coff, uint32_t csize) {
     if (!h) return;
@@ -371,32 +388,106 @@ static void idx_bnsh(const uint8_t *d, size_t n, size_t b, uint32_t file) {
             uint32_t coff = rd32(d, b + pctl + 0x700), cs = rd32(d, b + pctl + 0x6FC);
             if (!coff || coff > csz || cs > csz - coff) continue;
             uint32_t len = coff + cs;
+            uint64_t sh = shader_code_hash(d + b + pcode, len);
+            if (s == 5) {
+                uint32_t l0 = 1, l1 = 1, l2 = 1;
+                if (pctl + 0x754 <= fsz && b + pctl + 0x754 <= n) {
+                    l0 = rd32(d, b + pctl + 0x748); if (!l0) l0 = 1;
+                    l1 = rd32(d, b + pctl + 0x74C); if (!l1) l1 = 1;
+                    l2 = rd32(d, b + pctl + 0x750); if (!l2) l2 = 1;
+                }
+                idx_cs_add(sh, l0, l1, l2);
+            }
             if (!off_add(b + pcode)) continue;  // (variations share code: hash each once)
-            idx_add(shader_code_hash(d + b + pcode, len), file, (uint32_t)(b + pcode), len, coff, cs);
+            idx_add(sh, file, (uint32_t)(b + pcode), len, coff, cs);
         }
     }
 }
 
-static void idx_file(const char *path) {
+static bool has_suffix_icase(const char *s, const char *suf) {
+    size_t sl = strlen(s), tl = strlen(suf);
+    if (sl < tl) return false;
+    s += sl - tl;
+    for (size_t i = 0; i < tl; i++)
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)suf[i])) return false;
+    return true;
+}
+
+static uint8_t *zst_decompress_file(const char *path, size_t *out_len) {
+    *out_len = 0;
     FILE *f = plat_fopen(path, "rb");
-    if (!f) return;
+    if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint8_t *d = n > 0 && n < 0x7FFFFFFF ? malloc((size_t)n) : NULL;
-    if (d && fread(d, 1, (size_t)n, f) == (size_t)n) {
+    if (n <= 0 || n > (128L << 20)) { fclose(f); return NULL; }
+    uint8_t *src = malloc((size_t)n);
+    if (!src || fread(src, 1, (size_t)n, f) != (size_t)n) { free(src); fclose(f); return NULL; }
+    fclose(f);
+
+    unsigned long long fsz = ZSTD_getFrameContentSize(src, (size_t)n);
+    size_t cap = (fsz != ZSTD_CONTENTSIZE_UNKNOWN && fsz != ZSTD_CONTENTSIZE_ERROR && fsz > 0 && fsz <= (256ull << 20))
+                     ? (size_t)fsz
+                     : ((size_t)n * 4 < (1u << 20) ? (1u << 20) : (size_t)n * 4);
+    if (cap > (256u << 20)) cap = 256u << 20;
+    uint8_t *dst = malloc(cap);
+    ZSTD_DStream *ds = ZSTD_createDStream();
+    if (!dst || !ds) { free(src); free(dst); if (ds) ZSTD_freeDStream(ds); return NULL; }
+    ZSTD_initDStream(ds);
+
+    ZSTD_inBuffer in = {src, (size_t)n, 0};
+    ZSTD_outBuffer out = {dst, cap, 0};
+    bool ok = true;
+    while (in.pos < in.size) {
+        if (out.pos == out.size) {
+            if (cap >= (256u << 20)) { ok = false; break; }
+            size_t ncap = cap <= (128u << 20) ? cap * 2 : (256u << 20);
+            uint8_t *nd = realloc(dst, ncap);
+            if (!nd) { ok = false; break; }
+            dst = nd;
+            cap = ncap;
+            out.dst = dst;
+            out.size = cap;
+        }
+        size_t r = ZSTD_decompressStream(ds, &out, &in);
+        if (ZSTD_isError(r)) { ok = false; break; }
+    }
+    ZSTD_freeDStream(ds);
+    free(src);
+    if (!ok || !out.pos) { free(dst); return NULL; }
+    *out_len = out.pos;
+    return dst;
+}
+
+static void idx_file(const char *path, bool is_zst) {
+    uint8_t *d = NULL;
+    size_t sz = 0;
+    if (is_zst) {
+        d = zst_decompress_file(path, &sz);
+    } else {
+        FILE *f = plat_fopen(path, "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        d = n > 0 && n < 0x7FFFFFFF ? malloc((size_t)n) : NULL;
+        if (d && fread(d, 1, (size_t)n, f) == (size_t)n) sz = (size_t)n;
+        else { free(d); d = NULL; }
+        fclose(f);
+    }
+    if (d && sz >= 0x20) {
         uint32_t file = (uint32_t)idx_nfiles;
         bool any = false;
         off_reset();
-        for (size_t i = 0; i + 8 <= (size_t)n; i += 8)  // (containers are aligned)
-            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, (size_t)n, i, file); }
+        for (size_t i = 0; i + 8 <= sz; i += 8)  // (containers are aligned)
+            if (!memcmp(d + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(d, sz, i, file); }
         if (any) {
             idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
-            idx_files[idx_nfiles++] = (IdxSrc){strdup(path), NULL};
+            idx_files[idx_nfiles++] = (IdxSrc){strdup(path), NULL, 0, is_zst};
+            if (is_zst) idx_zst_files++;
         }
     }
     free(d);
-    fclose(f);
 }
 
 // The main module (exefs/main, an NSO) holds a few shaders of its own in its data (LZ4-compressed in the file): its
@@ -424,7 +515,7 @@ static void idx_nso(const char *path) {
                 if (!memcmp(seg + i, "BNSH\0\0\0\0", 8)) { any = true; idx_bnsh(seg, size, i, file); }
             if (any) {
                 idx_files = realloc(idx_files, sizeof *idx_files * (size_t)(idx_nfiles + 1));
-                idx_files[idx_nfiles++] = (IdxSrc){NULL, seg};
+                idx_files[idx_nfiles++] = (IdxSrc){NULL, seg, size, false};
             } else free(seg);
         }
     }
@@ -441,9 +532,12 @@ static void idx_dir(const char *dir, int depth) {
         if (ename[0] == '.') continue;
         char p[1024];
         snprintf(p, sizeof p, "%s/%s", dir, ename);
-        size_t l = strlen(ename);
-        const char *ext = l > 5 ? ename + l - 5 : "";
-        if (!strcmp(ext, "bfsha") || !strcmp(ext, ".ptcl") || (l > 4 && !strcmp(ename + l - 4, ".arc"))) idx_file(p);
+        if (!is_d && (has_suffix_icase(ename, ".bfsha.zst") || has_suffix_icase(ename, ".ptcl.zst") ||
+                      has_suffix_icase(ename, ".arc.zst")))
+            idx_file(p, true);
+        else if (!is_d && (has_suffix_icase(ename, ".bfsha") || has_suffix_icase(ename, ".ptcl") ||
+                           has_suffix_icase(ename, ".arc")))
+            idx_file(p, false);
         else if (is_d) idx_dir(p, depth + 1);
     }
     plat_closedir(dd);
@@ -451,11 +545,17 @@ static void idx_dir(const char *dir, int depth) {
 
 // The shader's code (+ its constants), read from the game files; NULL: not there
 static uint8_t *blob_read(const IdxEnt *e, ShaderBlob *b, FILE **files) {
+    IdxSrc *src = &idx_files[e->file];
+    if (src->is_zst && !src->mem && src->path)
+        src->mem = zst_decompress_file(src->path, &src->mem_sz);
     uint8_t *d = calloc(1, (size_t)e->size + 0x100);  // (zero padding past the constants)
-    if (idx_files[e->file].mem) memcpy(d, idx_files[e->file].mem + e->off, e->size);
-    else {
+    if (!d) return NULL;
+    if (src->mem) {
+        if ((uint64_t)e->off + e->size > src->mem_sz) { free(d); return NULL; }
+        memcpy(d, src->mem + e->off, e->size);
+    } else {
         FILE **f = &files[e->file];
-        if (!*f && !(*f = plat_fopen(idx_files[e->file].path, "rb"))) { free(d); return NULL; }
+        if (!*f && !(*f = plat_fopen(src->path, "rb"))) { free(d); return NULL; }
         if (fseek(*f, (long)e->off, SEEK_SET) || fread(d, 1, e->size, *f) != e->size) { free(d); return NULL; }
     }
     *b = (ShaderBlob){d, e->size, NULL, e->const_offset, e->const_size};
@@ -534,6 +634,16 @@ bool shader_prep_run(const char *romfs, void (*progress)(int done, int total), c
     return ok;
 }
 
+static void *prep_bg_waiter(void *arg) {
+    (void)arg;
+    while (renderer_prepare_pending()) {
+        struct timespec ts = {0, 50000000};
+        nanosleep(&ts, NULL);
+    }
+    renderer_prepare_end();
+    return NULL;
+}
+
 static bool prep_run_locked(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel) {
     double t0 = ms_now();
     char *list = NULL;
@@ -552,19 +662,8 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     }
     uint64_t seen_game;
     char *seen = shader_seen_read(&seen_game);  // (the player's own list: after the shipped one)
-    if ((!list || !*list) && (!seen || !*seen)) {
-        free(list);
-        free(seen);
-        if (progress) progress(1, 1);
-        return true;
-    }
     if (!list) list = strdup("");
-    if (!*list && (!seen || !*seen)) { free(list); free(seen); LOG("[shader] preparation: no variant list\n"); return false; }
     if (!renderer_prepare_begin()) { free(list); free(seen); LOG("[shader] preparation: no GPU device yet\n"); return false; }
-    int total = 0;
-    for (char *p = list; *p; p++) total += *p == '\n';
-    for (char *p = seen; p && *p; p++) total += *p == '\n';
-    if (progress) progress(0, total + 1);
     if (!idx_n) {
         idx_dir(romfs, 0);
         char parent[1100], exefs[1100], main_nso[1200];  // (<game files>/exefs/main, next to romfs/)
@@ -575,10 +674,20 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         idx_nso(main_nso);
     }
     double t_idx = ms_now() - t0;
-    if (idx_n) {  // (the player's list of other game files - none yet, or an update: only what this game has)
+    int total = (int)idx_cs_n;
+    for (char *p = list; *p; p++) total += *p == '\n';
+    for (char *p = seen; p && *p; p++) total += *p == '\n';
+    if (progress) progress(0, total + 1);
+    if (!idx_n && !*list && (!seen || !*seen)) {
+        free(list);
+        free(seen);
+        if (progress) progress(1, 1);
+        return true;
+    }
+    if (idx_n) {  // (only prune stale entries when updating from another known game id; stamp header if missing)
         uint64_t game = idx_game_id();
         char *keep = NULL;
-        if (seen && seen_game != game) {
+        if (seen && seen_game != 0 && seen_game != game) {
             size_t n = 0;
             keep = calloc(1, strlen(seen) + 1);
             for (char *line = seen, *next; *line; line = next) {
@@ -594,12 +703,16 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
             }
             free(seen);
             seen = strdup(keep);
+        } else if (seen && seen_game == 0) {
+            keep = strdup(seen);
         }
         shader_seen_prep_done(game, keep);
         free(keep);
     }
     FILE **files = calloc((size_t)idx_nfiles + 1, sizeof *files);
-    int done = 0, prepared = 0, missing = 0, failed = 0, prepared_seen = 0;
+    IdxCs *prep_cs_seen = idx_cs_n ? calloc(idx_cs_n, sizeof *prep_cs_seen) : NULL;
+    size_t prep_cs_seen_n = 0;
+    int done = 0, prepared = 0, missing = 0, failed = 0, prepared_seen = 0, prepared_cs = 0;
     for (int own = 0; own < 2; own++)  // the shipped list, then the player's own
     for (char *line = own ? seen : list, *next; line && *line && !(cancel && *cancel); line = next) {
         next = strchr(line, '\n');
@@ -612,30 +725,87 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         ShaderBlob bv = {0}, bf = {0};
         uint8_t *dv = ev ? blob_read(ev, &bv, files) : NULL, *df = ef ? blob_read(ef, &bf, files) : NULL;
         if (!dv || (r.kind == 'G' && !df)) missing++;
-        else if (renderer_prepare(&r, &bv, &bf)) *(own ? &prepared_seen : &prepared) += 1;
-        else failed++;
+        else if (renderer_prepare(&r, &bv, &bf)) {
+            *(own ? &prepared_seen : &prepared) += 1;
+            if (r.kind == 'C' && prep_cs_seen && prep_cs_seen_n < idx_cs_n)
+                prep_cs_seen[prep_cs_seen_n++] = (IdxCs){r.vs, {r.local[0], r.local[1], r.local[2]}};
+        } else failed++;
         free(dv);
         free(df);
         if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
     }
-    while (!(cancel && *cancel) && renderer_prepare_pending()) {  // (the last builds)
+    while (!(cancel && *cancel) && renderer_prepare_pending()) {  // finish seen + shipped synchronously (<2s when cached)
         if (progress) progress(done - renderer_prepare_pending(), total + 1);
         struct timespec ts = {0, 5000000};
         nanosleep(&ts, NULL);
     }
-    if (!(cancel && *cancel)) renderer_prepare_end();
+    // Translate & queue all standalone Compute shaders across .bfsha.zst / .ptcl.zst / NSO (no graphics state dependency).
+    for (size_t i = 0; i < idx_cs_n && !(cancel && *cancel); i++) {
+        bool already = false;
+        for (size_t j = 0; j < prep_cs_seen_n; j++) {
+            if (prep_cs_seen[j].hash == idx_cs[i].hash &&
+                prep_cs_seen[j].local[0] == idx_cs[i].local[0] &&
+                prep_cs_seen[j].local[1] == idx_cs[i].local[1] &&
+                prep_cs_seen[j].local[2] == idx_cs[i].local[2]) {
+                already = true;
+                break;
+            }
+        }
+        if (already) {
+            if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+            continue;
+        }
+        ShaderRec r = {.kind = 'C', .vs = idx_cs[i].hash,
+                       .local = {idx_cs[i].local[0], idx_cs[i].local[1], idx_cs[i].local[2]}};
+        const IdxEnt *ev = idx_find(r.vs);
+        ShaderBlob bv = {0};
+        uint8_t *dv = ev ? blob_read(ev, &bv, files) : NULL;
+        if (!dv) missing++;
+        else if (renderer_prepare(&r, &bv, NULL)) prepared_cs++;
+        else failed++;
+        free(dv);
+        if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+    }
+    free(prep_cs_seen);
+    bool full_wait = (progress != NULL) || (getenv("LARECOMP_SHADER_PREP_SYNC") && atoi(getenv("LARECOMP_SHADER_PREP_SYNC")) != 0);
+    double cs_wait_t0 = ms_now();
+    while (!(cancel && *cancel) && renderer_prepare_pending()) {
+        if (!full_wait && (ms_now() - cs_wait_t0) >= 500.0) break;
+        if (progress) progress(done - renderer_prepare_pending(), total + 1);
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+    int bg_pending = renderer_prepare_pending();
+    if (!(cancel && *cancel)) {
+        if (bg_pending == 0) {
+            renderer_prepare_end();
+        } else {
+            pthread_t wt;
+            if (pthread_create(&wt, NULL, prep_bg_waiter, NULL) == 0) pthread_detach(wt);
+            else renderer_prepare_end();
+        }
+    }
     if (progress) progress(total + 1, total + 1);
-    for (int i = 0; i < idx_nfiles; i++) if (files[i]) fclose(files[i]);
+    for (int i = 0; i < idx_nfiles; i++) {
+        if (files[i]) fclose(files[i]);
+        if (idx_files[i].is_zst && idx_files[i].mem) {
+            free(idx_files[i].mem);
+            idx_files[i].mem = NULL;
+            idx_files[i].mem_sz = 0;
+        }
+    }
     free(files);
     free(list);
     free(seen);
-    LOG("[shader] prepared %d + %d seen before, not found %d%s%s (%d failed; index %zu shaders in %.0f ms, total %.0f ms)\n",
-        prepared, prepared_seen, missing, cancel && *cancel ? ", " : "", cancel && *cancel ? "skipped" : "", failed, idx_n, t_idx, ms_now() - t0);
+    LOG("[shader-prep] prepared %d shipped + %d seen + %d compute (%zu unique cs indexed; %d found, %d missing, %d failed, %d bg compiling); indexed %zu shaders in %d files (%d zst) in %.0f ms (index %.0f ms)\n",
+        prepared, prepared_seen, prepared_cs, idx_cs_n, prepared + prepared_seen + prepared_cs, missing, failed,
+        bg_pending, idx_n, idx_nfiles, idx_zst_files, ms_now() - t0, t_idx);
     return true;
 }
 
 void shader_prep_boot(const char *romfs) {
     const char *e = getenv("LARECOMP_SHADER_PREP");
-    if (!e || !atoi(e)) return;
+    if (e && !atoi(e)) return;
+    if (!romfs || !*romfs) return;
     shader_prep_run(romfs, NULL, NULL);
 }

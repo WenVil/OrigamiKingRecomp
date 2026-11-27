@@ -60,7 +60,7 @@ Settings g_settings = {
     .diff_damage = 1.0f,
     .walk_speed = 1.0f,
     .walk_speed_dungeons = false,
-    .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
+    .upscaler = UPSCALE_BILINEAR,
     .upscaler_auto = true,
     .res_auto = true,
     .livesplit_host = "localhost:16834",
@@ -84,7 +84,7 @@ Settings g_settings = {
     .skip_launcher = false,
     .vk_wait_pipes = true,
     .vk_copy_vertices = false,
-    .vk_gpu_overlap = true,
+    .vk_gpu_overlap = false,
     .hotkey_menu = SDL_SCANCODE_F1,
     .hotkey_hud = SDL_SCANCODE_F2,
     .hotkey_speed = SDL_SCANCODE_F3,
@@ -219,9 +219,11 @@ const char *settings_language_name(void) {
     return "English";
 }
 
-int g_default_upscaler = UPSCALE_SHARP;
+int g_default_upscaler = UPSCALE_BILINEAR;
 int g_default_res_mode = RES_MATCH;
 bool g_gpu_integrated;
+static bool g_seen_vk_overlap;
+static bool g_seen_vk_wait_pipes;
 
 static const char *const k_window_modes[] = {"windowed", "borderless", "exclusive"};
 static const char *const k_output_res[] = {"auto", "720p", "1080p", "1440p", "4k"};
@@ -263,10 +265,13 @@ void settings_resolve_defaults(bool integrated) {
     const char *e = getenv("LARECOMP_INTEGRATED");
     if (e && *e) integrated = atoi(e) != 0;
     g_gpu_integrated = integrated;
-    g_default_upscaler = integrated ? UPSCALE_BILINEAR : UPSCALE_SHARP;
+    bool zelda = game_is_zelda();
+    g_default_upscaler = (integrated || !zelda) ? UPSCALE_BILINEAR : UPSCALE_SHARP;
     g_default_res_mode = RES_MATCH;  // (Dynamic is not a default until it is reliable: user 2026-10-18)
     if (g_settings.upscaler_auto) g_settings.upscaler = g_default_upscaler;
     if (g_settings.res_auto) g_settings.res_mode = g_default_res_mode;
+    if (!g_seen_vk_overlap) g_settings.vk_gpu_overlap = zelda;
+    if (!g_seen_vk_wait_pipes) g_settings.vk_wait_pipes = zelda;
     LOG("[settings] %s GPU: upscaler %s (%s), resolution %s (%s), anti-aliasing %s\n", integrated ? "integrated" : "discrete / other",
         g_settings.upscaler == UPSCALE_BILINEAR ? "bilinear" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "metalfx",
         g_settings.upscaler_auto ? "default" : "chosen", res_name(g_settings.res_mode), g_settings.res_auto ? "default" : "chosen",
@@ -405,9 +410,9 @@ void settings_load(void) {
             g_settings.game_lang = parse_choice(v ? v : val, k_game_langs, N_GAME_LANGS, GAME_LANG_ZH_HANS);
         }
         else if (!strcmp(key, "skip_launcher")) g_settings.skip_launcher = atoi(val) != 0;
-        else if (!strcmp(key, "vk_wait_pipes")) g_settings.vk_wait_pipes = atoi(val) != 0;
+        else if (!strcmp(key, "vk_wait_pipes")) { g_settings.vk_wait_pipes = atoi(val) != 0; g_seen_vk_wait_pipes = true; }
         else if (!strcmp(key, "vk_copy_vertices")) g_settings.vk_copy_vertices = atoi(val) != 0;
-        else if (!strcmp(key, "vk_gpu_overlap")) g_settings.vk_gpu_overlap = atoi(val) != 0;
+        else if (!strcmp(key, "vk_gpu_overlap")) { g_settings.vk_gpu_overlap = atoi(val) != 0; g_seen_vk_overlap = true; }
         else if (!strcmp(key, "hotkey_menu")) g_settings.hotkey_menu = parse_hotkey(val, SDL_SCANCODE_F1);
         else if (!strcmp(key, "hotkey_hud")) g_settings.hotkey_hud = parse_hotkey(val, SDL_SCANCODE_F2);
         else if (!strcmp(key, "hotkey_speed")) g_settings.hotkey_speed = parse_hotkey(val, SDL_SCANCODE_F3);

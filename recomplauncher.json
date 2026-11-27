@@ -694,25 +694,25 @@
     },
     {
       "id": "vk_wait_pipes",
-      "label": "Wait for shader pipelines",
-      "group": "Advanced",
-      "help": "Waits for pipeline compilation during command recording to avoid missing draws.",
+      "label": "Shader compilation",
+      "group": "Display",
+      "help": "Sync waits before drawing so new effects never pop in, with brief stutters; Async (recommended) compiles in the background for smooth pacing while Compute shaders precompile at boot.",
       "choices": [
         {
-          "label": "On",
+          "label": "Sync (Complete frames)",
           "set": {
             "vk_wait_pipes": "1"
           }
         },
         {
-          "label": "Off",
+          "label": "Async (Smooth, recommended)",
           "set": {
             "vk_wait_pipes": "0"
           }
         }
       ],
       "defaults": {
-        "vk_wait_pipes": "1"
+        "vk_wait_pipes": "0"
       }
     },
     {

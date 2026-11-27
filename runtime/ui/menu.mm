@@ -612,6 +612,16 @@ static void tab_display_v13(float scale) {
             settings_save();
         }
     }
+    {
+        const char *sc_opts[2] = {ui_tr(STR_SHADER_COMP_SYNC), ui_tr(STR_SHADER_COMP_ASYNC)};
+        int sci = g_settings.vk_wait_pipes ? 0 : 1;
+        int sc_def = is_v13_ui() ? 1 : 0;
+        if (opt_choice(ui_tr(STR_OPT_SHADER_COMP), &sci, sc_opts, 2, sc_def,
+                       ui_tr(STR_OPT_SHADER_COMP_DESC), false)) {
+            g_settings.vk_wait_pipes = (sci == 0);
+            settings_save();
+        }
+    }
 
     opt_section(ui_tr(STR_SEC_MONITOR_PACE));
     const char *hud_opts[3] = {ui_tr(STR_HUD_OFF), ui_tr(STR_HUD_FPS), ui_tr(STR_HUD_DETAILED)};
@@ -725,11 +735,9 @@ static void tab_advanced_v13(float scale, bool in_game) {
     opt_toggle(ui_tr(STR_OPT_VK_EXPAND), &show_vk_adv, false, ui_tr(STR_OPT_VK_EXPAND_DESC));
     if (show_vk_adv) {
         opt_indent(1);
-        if (opt_toggle(ui_tr(STR_OPT_VK_WAIT_PIPES), &g_settings.vk_wait_pipes, true, ui_tr(STR_OPT_VK_WAIT_PIPES_DESC)))
-            settings_save();
         if (opt_toggle(ui_tr(STR_OPT_VK_COPY_VERTS), &g_settings.vk_copy_vertices, false, ui_tr(STR_OPT_VK_COPY_VERTS_DESC)))
             settings_save();
-        if (opt_toggle(ui_tr(STR_OPT_VK_OVERLAP), &g_settings.vk_gpu_overlap, true, ui_tr(STR_OPT_VK_OVERLAP_DESC)))
+        if (opt_toggle(ui_tr(STR_OPT_VK_OVERLAP), &g_settings.vk_gpu_overlap, !is_v13_ui(), ui_tr(STR_OPT_VK_OVERLAP_DESC)))
             settings_save();
         opt_indent(-1);
     }

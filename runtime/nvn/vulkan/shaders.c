@@ -1,6 +1,7 @@
 // GLSL -> SPIR-V (shaderc), descriptor layouts from the SPIR-V itself, translated NVN programs, built-in shaders.
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <shaderc/shaderc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,12 +117,20 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
 // No spirv-opt by default: it rewrote the depth pre-pass and colour-pass vertex shaders differently enough that
 // their depths stopped matching (EQUAL test: black holes in foliage), and it was most of the compile time; the
 // driver optimises anyway. LARECOMP_VK_OPT=1 turns it back on (experiments).
+static _Atomic uint64_t stat_spv_hits, stat_spv_misses;
+
+void vk_spirv_cache_stats(uint64_t *hits, uint64_t *misses) {
+    if (hits) *hits = atomic_load(&stat_spv_hits);
+    if (misses) *misses = atomic_load(&stat_spv_misses);
+}
+
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
     uint64_t h = src_hash(src, stage);
     static int nocache = -1;
     if (nocache < 0) nocache = getenv("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
     uint32_t *out = nocache ? NULL : cache_load(h, nwords);
-    if (out) return out;
+    if (out) { atomic_fetch_add(&stat_spv_hits, 1); return out; }
+    atomic_fetch_add(&stat_spv_misses, 1);
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();

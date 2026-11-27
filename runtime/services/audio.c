@@ -655,6 +655,80 @@ static int renderer_queue_target(const Renderer *r, uint32_t N, int frame_bytes)
     return target;
 }
 
+static void audio_sleep_ns(uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+    nanosleep(&ts, NULL);
+}
+
+static uint64_t audio_pace_next(uint64_t next, uint64_t period_ns) {
+    uint64_t now = plat_now_ns();
+    if (!next || now > next + 100000000ull || next > now + 100000000ull) next = now;
+    if (next > now) audio_sleep_ns(next - now);
+    return next + period_ns;
+}
+
+// Wait until an SDL audio stream drains past `target`, bounding stalls when Windows suspends/disconnects the
+// audio device while AFK so r->event / a->event never freeze the game.
+static bool audio_wait_drain_bounded(SDL_AudioStream *st, int target, bool ge_cmp, volatile bool *quit,
+                                     int *stream_mode, const char *tag, uint64_t *last_reopen_ns, bool *stalled,
+                                     int *prev_q, int *warns, bool *want_reopen) {
+    *want_reopen = false;
+    if (!st) return false;
+    int q = SDL_GetAudioStreamQueued(st);
+    if (*stalled) {
+        if (q < *prev_q && (ge_cmp ? (q < target) : (q <= target))) {
+            *stalled = false;
+            *prev_q = q;
+            return false;
+        }
+        *prev_q = q;
+        uint64_t now = plat_now_ns();
+        if (ge_cmp ? (q >= target) : (q > target)) {
+            if (!*last_reopen_ns || now - *last_reopen_ns >= 2000000000ull) {
+                *last_reopen_ns = now;
+                *want_reopen = true;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (ge_cmp ? (q < target) : (q <= target)) {
+        *prev_q = q;
+        return false;
+    }
+    SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(st);
+    if (dev && SDL_AudioDevicePaused(dev)) SDL_ResumeAudioStreamDevice(st);
+    uint64_t now = plat_now_ns();
+    uint64_t t_start = now, t_prog = now;
+    int q_best = q;
+    while (!*quit && rt_speed_mult() == 1 && g_settings.audio_channels == *stream_mode) {
+        q = SDL_GetAudioStreamQueued(st);
+        if (ge_cmp ? (q < target) : (q <= target)) {
+            *prev_q = q;
+            return false;
+        }
+        now = plat_now_ns();
+        if (q < q_best) { q_best = q; t_prog = now; }
+        dev = SDL_GetAudioStreamDevice(st);
+        if (!dev || (now - t_prog) >= 120000000ull || (now - t_start) >= 400000000ull) {
+            if (*warns < 8) {
+                (*warns)++;
+                LOG("[%s] audio stream stalled (queued=%d target=%d dev=%u paused=%d); recovering\n",
+                    tag, q, target, (unsigned)dev, dev ? (int)SDL_AudioDevicePaused(dev) : -1);
+            }
+            *stalled = true;
+            *prev_q = q;
+            if (!*last_reopen_ns || now - *last_reopen_ns >= 2000000000ull) {
+                *last_reopen_ns = now;
+                *want_reopen = true;
+            }
+            return true;
+        }
+        audio_sleep_ns(1000000ull);
+    }
+    return false;
+}
+
 static void renderer_open_output(Renderer *r);
 
 static void *renderer_tick(void *arg) {
@@ -664,9 +738,10 @@ static void *renderer_tick(void *arg) {
     int och = r->out_chans ? r->out_chans : 2;
     int frame_bytes = (int)(N * (uint32_t)och * sizeof(float));
     int target = renderer_queue_target(r, N, frame_bytes);
-    uint64_t next = 0;
-    struct timespec now;
-    bool was_fast = false;
+    uint64_t next = 0, last_reopen_ns = 0;
+    uint64_t frame_ns = (uint64_t)N * 1000000000ull / (r->sample_rate ? r->sample_rate : 48000);
+    bool was_fast = false, stalled = false;
+    int prev_q = 0, stall_warns = 0;
     while (!r->quit) {
         if (r->stream && g_settings.audio_channels != r->stream_mode) {
             SDL_DestroyAudioStream(r->stream);
@@ -676,30 +751,40 @@ static void *renderer_tick(void *arg) {
             frame_bytes = (int)(N * (uint32_t)och * sizeof(float));
             target = renderer_queue_target(r, N, frame_bytes);
             next = 0;
+            stalled = false;
         }
         uint64_t mult = rt_speed_mult();
+        bool put_audio = (r->stream && mult == 1);
         if (mult > 1) {
             if (r->stream && !was_fast) SDL_ClearAudioStream(r->stream);
             was_fast = true;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            uint64_t t = now.tv_sec * 1000000000ull + now.tv_nsec;
-            if (!next || next + 100000000ull < t) next = t;
-            if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
-            next += (uint64_t)N * 1000000000ull / r->sample_rate / mult;
+            stalled = false;
+            next = audio_pace_next(next, frame_ns / mult);
         } else {
             if (was_fast) { was_fast = false; next = 0; }
             if (r->stream) {
-                while (SDL_GetAudioStreamQueued(r->stream) >= target && !r->quit &&
-                       rt_speed_mult() == 1 && g_settings.audio_channels == r->stream_mode) {
-                    struct timespec ts = {0, 1000000};
-                    nanosleep(&ts, NULL);
+                bool want_reopen = false;
+                if (audio_wait_drain_bounded(r->stream, target, true, &r->quit, &r->stream_mode, "audren",
+                                             &last_reopen_ns, &stalled, &prev_q, &stall_warns, &want_reopen)) {
+                    if (want_reopen) {
+                        SDL_DestroyAudioStream(r->stream);
+                        r->stream = NULL;
+                        renderer_open_output(r);
+                        och = r->out_chans ? r->out_chans : 2;
+                        frame_bytes = (int)(N * (uint32_t)och * sizeof(float));
+                        target = renderer_queue_target(r, N, frame_bytes);
+                        if (r->stream) prev_q = SDL_GetAudioStreamQueued(r->stream);
+                    } else {
+                        put_audio = false;  // avoid piling data into a suspended stream until next reopen probe
+                    }
+                    next = audio_pace_next(next, frame_ns);
+                } else if (stalled) {
+                    next = audio_pace_next(next, frame_ns);
+                } else {
+                    next = 0;
                 }
             } else {
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                uint64_t t = now.tv_sec * 1000000000ull + now.tv_nsec;
-                if (!next) next = t;
-                if (next > t) { struct timespec ts = {0, (long)(next - t)}; nanosleep(&ts, NULL); }
-                next += (uint64_t)N * 1000000000ull / r->sample_rate;
+                next = audio_pace_next(next, frame_ns);
             }
         }
         pthread_mutex_lock(&r->lock);
@@ -710,7 +795,11 @@ static void *renderer_tick(void *arg) {
             memset(out, 0, frame_bytes);
         }
         pthread_mutex_unlock(&r->lock);
-        if (r->stream && mult == 1) { apply_gain(r->stream); SDL_PutAudioStreamData(r->stream, out, frame_bytes); }
+        if (put_audio && r->stream) {
+            apply_gain(r->stream);
+            SDL_PutAudioStreamData(r->stream, out, frame_bytes);
+            if (stalled) prev_q = SDL_GetAudioStreamQueued(r->stream);
+        }
         if (r->wav && r->state == 0 && och == 2) {
             fwrite(out, 1, frame_bytes, r->wav);
             r->wav_bytes += frame_bytes;
@@ -1257,41 +1346,68 @@ static void *audout_thread(void *arg) {
     int target = audout_queue_target(a);
     int16_t *scratch = NULL;
     size_t scratch_cap = 0;
+    uint64_t next = 0, last_reopen_ns = 0;
+    bool stalled = false;
+    int prev_q = 0, stall_warns = 0;
     while (!a->quit) {
         if (a->stream && g_settings.audio_channels != a->stream_mode) {
             SDL_DestroyAudioStream(a->stream);
             a->stream = NULL;
             audout_open_stream(a);
             target = audout_queue_target(a);
+            stalled = false;
+            next = 0;
         }
         pthread_mutex_lock(&a->lock);
         uint64_t size = 0, tag = 0, data = 0;
         if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
         pthread_mutex_unlock(&a->lock);
-        if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
+        if (!size) { next = 0; audio_sleep_ns(1000000ull); continue; }
         uint64_t frames = size / (2 * ch);
+        uint64_t frame_ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
         uint64_t mult = rt_speed_mult();
         if (mult > 1) {
             if (a->stream && !a->was_fast) SDL_ClearAudioStream(a->stream);
             a->was_fast = true;
+            stalled = false;
+            next = 0;
             // Accelerated: play nothing and hand the buffer back after its scaled duration.
-            uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000) / mult;
-            struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
-            nanosleep(&ts, NULL);
+            audio_sleep_ns(frame_ns / mult);
         } else if (a->stream) {
             a->was_fast = false;
-            apply_gain(a->stream);
-            audout_put_data(a, (const void *)(uintptr_t)data, size, ch, &scratch, &scratch_cap);
-            while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit &&
-                   rt_speed_mult() == 1 && g_settings.audio_channels == a->stream_mode) {
-                struct timespec ts = {0, 1000000};
-                nanosleep(&ts, NULL);
+            bool was_stalled = stalled;
+            if (!stalled) {
+                apply_gain(a->stream);
+                audout_put_data(a, (const void *)(uintptr_t)data, size, ch, &scratch, &scratch_cap);
+            }
+            bool want_reopen = false;
+            if (audio_wait_drain_bounded(a->stream, target, false, &a->quit, &a->stream_mode, "audout",
+                                         &last_reopen_ns, &stalled, &prev_q, &stall_warns, &want_reopen)) {
+                if (want_reopen) {
+                    SDL_DestroyAudioStream(a->stream);
+                    a->stream = NULL;
+                    audout_open_stream(a);
+                    target = audout_queue_target(a);
+                    if (a->stream) {
+                        apply_gain(a->stream);
+                        audout_put_data(a, (const void *)(uintptr_t)data, size, ch, &scratch, &scratch_cap);
+                        prev_q = SDL_GetAudioStreamQueued(a->stream);
+                    }
+                }
+                next = audio_pace_next(next, frame_ns);
+            } else if (stalled) {
+                if (was_stalled && a->stream) {
+                    apply_gain(a->stream);
+                    audout_put_data(a, (const void *)(uintptr_t)data, size, ch, &scratch, &scratch_cap);
+                    prev_q = SDL_GetAudioStreamQueued(a->stream);
+                }
+                next = audio_pace_next(next, frame_ns);
+            } else {
+                next = 0;
             }
         } else {
             a->was_fast = false;
-            uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
-            struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
-            nanosleep(&ts, NULL);
+            audio_sleep_ns(frame_ns);
         }
         if (a->wav && data) { fwrite((const void *)(uintptr_t)data, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         pthread_mutex_lock(&a->lock);

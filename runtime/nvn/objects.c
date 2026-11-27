@@ -268,10 +268,15 @@ NVN(nvnMemoryPoolInitialize) {
     p->size = G(uint64_t, A(1), 0x18);
     p->flags = G(uint32_t, A(1), 8);
     SET_HOST(A(0), p);
-    static int logged_pools = 0;
+    static int logged_pools = 0, logged_unaligned = 0;
     if ((p->storage & 0xffffull) != 0) {
-        LOG("[nvn-align-warn] pool storage=%#llx size=%#llx NOT 64KB aligned\n",
-            (unsigned long long)p->storage, (unsigned long long)p->size);
+        if (logged_unaligned < 10) {
+            LOG("[nvn-align-warn] pool storage=%#llx size=%#llx NOT 64KB aligned\n",
+                (unsigned long long)p->storage, (unsigned long long)p->size);
+        } else if (logged_unaligned == 10) {
+            LOG("[nvn-align-warn] further unaligned pool warnings suppressed\n");
+        }
+        logged_unaligned++;
     } else if (logged_pools++ < 20) {
         LOG("[nvn-pool] storage=%#llx size=%#llx\n",
             (unsigned long long)p->storage, (unsigned long long)p->size);

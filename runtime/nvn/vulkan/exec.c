@@ -124,6 +124,13 @@ static int pages_cpu_written(uint64_t addr, uint64_t size, uint32_t since, uint3
 static const char *heap_tracking_reason(void);  // (why the heap has no page write tracking, for the log)
 static bool overlap_on(void) {
     static int env = -2, watch_ok = -1, logged = 0;
+    if (vamm_mode || (game_version() && !game_is_zelda())) {
+        if (!logged) {
+            logged = 1;
+            LOG("[vk] GPU overlap off: VAMM mode uses sparse ALIAS_BASE without storage snapshot protection\n");
+        }
+        return false;
+    }
     if (env == -2) {
         const char *e = getenv("LARECOMP_GPU_OVERLAP"), *w = getenv("LARECOMP_OVERLAP_WATCH");
         uint32_t g;
@@ -1879,10 +1886,18 @@ void slow_note_build(const char *what, uint64_t ns);  // (slowframe.h: the slow-
 void slow_note_cache_hit(void);                       // and the pipelines the driver's cache had)
 ShaderInfo *slow_translate(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key);
 #define maxwell_translate slow_translate  // (the translations below: counted and timed for the slow-frame log)
+static _Atomic uint64_t stat_pcache_hits, stat_pcache_misses;
 #define SLOW_FEEDBACK(info) VkPipelineCreationFeedback fb_ = {0}; VkPipelineCreationFeedbackCreateInfo fbi_ = \
     {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pNext = (info).pNext, .pPipelineCreationFeedback = &fb_}; \
     (info).pNext = &fbi_
-#define SLOW_FEEDBACK_HIT() do { if (fb_.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) slow_note_cache_hit(); } while (0)
+#define SLOW_FEEDBACK_HIT() do { \
+    if (fb_.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) { \
+        slow_note_cache_hit(); \
+        atomic_fetch_add(&stat_pcache_hits, 1); \
+    } else { \
+        atomic_fetch_add(&stat_pcache_misses, 1); \
+    } \
+} while (0)
 
 // A build the driver takes over a second for is logged with its shaders: draws and dispatches are skipped until it
 // is done, which looked like a rendering bug (the chain chomps' compute with the heap in chunks: never ready).
@@ -5889,7 +5904,14 @@ static void prep_job(void (*fn)(void *), void *arg) {
 }
 
 static _Atomic int prep_pipe_dups;  // records whose pipeline another record already made
-bool renderer_prepare_begin(void) { return g_vk.dev != VK_NULL_HANDLE; }
+static uint64_t prep_pc_hit0, prep_pc_miss0, prep_spv_hit0, prep_spv_miss0;
+bool renderer_prepare_begin(void) {
+    if (g_vk.dev == VK_NULL_HANDLE) return false;
+    prep_pc_hit0 = atomic_load(&stat_pcache_hits);
+    prep_pc_miss0 = atomic_load(&stat_pcache_misses);
+    vk_spirv_cache_stats(&prep_spv_hit0, &prep_spv_miss0);
+    return true;
+}
 int renderer_prepare_pending(void) { return prep_pending; }
 static void gpl_probe(void);
 static void gpl_probe_note(Pipe *pp);
@@ -5898,11 +5920,18 @@ void renderer_prepare_end(void) {
     static bool logged;        // (the counts: once per process, the background preparation runs once)
     if (!logged) {
         logged = true;
+        uint64_t pc_hit1 = atomic_load(&stat_pcache_hits), pc_miss1 = atomic_load(&stat_pcache_misses);
+        uint64_t spv_hit1 = 0, spv_miss1 = 0;
+        vk_spirv_cache_stats(&spv_hit1, &spv_miss1);
         pthread_mutex_lock(&prep_lock);
-        size_t n = prep_pipes_n;
+        size_t n = prep_pipes_n, ncs = prep_cs_n;
         pthread_mutex_unlock(&prep_lock);
         LOG("[vk] prepared %zu pipelines (%d records shared one, vertex input %s)\n", n, atomic_load(&prep_pipe_dups),
             g_vk.vids ? "dynamic" : "in each pipeline");
+        LOG("[shader-prep] vk cache: %zu gfx + %zu cs ready; pipelines cached %llu, compiled %llu; spirv cached %llu, compiled %llu\n",
+            n, ncs,
+            (unsigned long long)(pc_hit1 - prep_pc_hit0), (unsigned long long)(pc_miss1 - prep_pc_miss0),
+            (unsigned long long)(spv_hit1 - prep_spv_hit0), (unsigned long long)(spv_miss1 - prep_spv_miss0));
         if (g_vk.gpl_probe) gpl_probe();
     }
 }
@@ -7732,7 +7761,13 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", ei, 1, e, pe, false);
-        float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+        static float rcas_stops = -1.0f;
+        if (rcas_stops < 0.0f) {
+            const char *se = getenv("LARECOMP_FSR_SHARP");
+            float s = se ? strtof(se, NULL) : 0.9f;  // gentle sharpening (0.9 stops vs 0.2 avoids paper grain ringing)
+            rcas_stops = s < 0.0f ? 0.0f : s > 2.0f ? 2.0f : s;
+        }
+        float pr[8] = {exp2f(-rcas_stops), 0, 0, 0, (float)ow, (float)oh};
         VkImageView ri_[3] = {post_view(e)};
         post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
         v = post_view(r);

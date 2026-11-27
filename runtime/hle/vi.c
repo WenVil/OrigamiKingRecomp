@@ -28,6 +28,7 @@ static void *vsync_thread(void *arg) {
             plat_thread_realtime(period);
         }
         next += period;
+        if (next > plat_now_ns() + period * 3ull) next = plat_now_ns() + period;
         plat_sleep_until_ns(next);
         uint64_t now = plat_now_ns();
         if (now > next + period * 3) {
