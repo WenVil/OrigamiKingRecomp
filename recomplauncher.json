@@ -229,7 +229,7 @@
       "id": "resolution",
       "label": "Internal resolution",
       "group": "Display",
-      "help": "Internal 3D rendering scale relative to the Switch's 1080p output. Higher values sharpen 3D scenes at greater GPU cost.",
+      "help": "Internal 3D rendering scale (Docked base: 1600x900 3D, 1920x1080 UI). 1.2x renders true 1080p 3D and fits 4GB VRAM cleanly; 1.5x/2x need 6GB+/8GB+ VRAM.",
       "choices": [
         {
           "label": "Auto",
@@ -244,19 +244,25 @@
           }
         },
         {
-          "label": "1x (1080p)",
+          "label": "1x (900p Native)",
           "set": {
             "resolution": "1x"
           }
         },
         {
-          "label": "1.5x",
+          "label": "1.2x (1080p · 4GB VRAM Rec)",
+          "set": {
+            "resolution": "1.2x"
+          }
+        },
+        {
+          "label": "1.5x (1350p · 6GB+ VRAM)",
           "set": {
             "resolution": "1.5x"
           }
         },
         {
-          "label": "2x (4K)",
+          "label": "2x (1800p / 4K · 8GB+ VRAM)",
           "set": {
             "resolution": "2x"
           }

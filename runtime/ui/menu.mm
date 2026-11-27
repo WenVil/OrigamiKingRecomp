@@ -586,14 +586,18 @@ static void tab_display_v13(float scale) {
 
     opt_section(ui_tr(STR_SEC_RENDER_SCALE));
     {
-        const char *scale_labels[3] = {ui_tr(STR_SCALE_1X), ui_tr(STR_SCALE_1_5X), ui_tr(STR_SCALE_2X)};
-        int si = g_settings.res_mode == 2 ? 2 : g_settings.res_mode == RES_1_5X ? 1 : 0;
+        static const int scale_modes[5] = {1, RES_1_2X, RES_1_5X, 2, RES_MATCH};
+        const char *scale_labels[5] = {ui_tr(STR_SCALE_1X), ui_tr(STR_SCALE_1_2X), ui_tr(STR_SCALE_1_5X), ui_tr(STR_SCALE_2X),
+                                       ui_tr(STR_SCALE_MATCH)};
+        int si = 0;
+        for (int i = 0; i < 5; i++)
+            if (g_settings.res_mode == scale_modes[i]) { si = i; break; }
         float sx = 1.0f, sy = 1.0f;
         renderer_get_scale(&sx, &sy);
-        char desc[384];
-        snprintf(desc, sizeof desc, ui_tr(STR_OPT_RENDER_SCALE_DESC_FMT), 1920.0 * sx, 1080.0 * sy);
-        if (opt_choice(ui_tr(STR_OPT_RENDER_SCALE), &si, scale_labels, 3, 0, desc, false)) {
-            g_settings.res_mode = (si == 2) ? 2 : (si == 1) ? RES_1_5X : 1;
+        char desc[768];
+        snprintf(desc, sizeof desc, ui_tr(STR_OPT_RENDER_SCALE_DESC_FMT), 1600.0 * sx, 900.0 * sy, 1920.0 * sx, 1080.0 * sy);
+        if (opt_choice(ui_tr(STR_OPT_RENDER_SCALE), &si, scale_labels, 5, 0, desc, false)) {
+            g_settings.res_mode = scale_modes[si];
             g_settings.res_auto = false;
             settings_save();
         }

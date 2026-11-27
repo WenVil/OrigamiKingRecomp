@@ -454,6 +454,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     }
     p_mode = mode, p_ups = g_settings.upscaler, p_aa = g_settings.antialias;
     if (forced > 0) h = forced;
+    else if (mode == RES_1_2X) h = 1.2;
     else if (mode == RES_1_5X) h = 1.5;
     else if (mode >= 1 && mode <= 8) h = (is_zelda && mode == 1 && g_gpu_integrated) ? 720 / 1080.0 : mode;
     else {

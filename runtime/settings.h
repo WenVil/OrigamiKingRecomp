@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_1_5X = 13 };
+enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_1_5X = 13, RES_1_2X = 14 };
 enum { WIN_WINDOWED = 0, WIN_BORDERLESS = 1, WIN_EXCLUSIVE = 2 };
 enum { OUT_RES_AUTO = 0, OUT_RES_720P = 1, OUT_RES_1080P = 2, OUT_RES_1440P = 3, OUT_RES_4K = 4 };
 enum { ASPECT_MODE_LOCK_16_9 = 0, ASPECT_MODE_STRETCH = 1 };

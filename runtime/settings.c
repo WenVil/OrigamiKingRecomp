@@ -256,6 +256,7 @@ static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi :
 
 static const char *res_name(int m) {
     static char n[8];
+    if (m == RES_1_2X) return "1.2x";
     if (m == RES_1_5X) return "1.5x";
     if (m >= 1 && m <= 8) { snprintf(n, sizeof n, "%dx", m); return n; }
     return m == RES_DYNAMIC ? "dynamic" : m == RES_Q75 ? "75%" : m == RES_Q50 ? "50%" : m == RES_Q25 ? "25%" : "match";
@@ -333,7 +334,7 @@ void settings_load(void) {
             if (g_settings.res_auto) { g_settings.res_mode = g_default_res_mode; continue; }
             g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
-                                  !strcmp(val, "1.5x") ? RES_1_5X :
+                                  !strcmp(val, "1.2x") ? RES_1_2X : !strcmp(val, "1.5x") ? RES_1_5X :
                                   (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
         }
         else if (!strcmp(key, "upscaler")) {  // (metalfx / fsr1: this OS's; auto: never chosen, the GPU's default)
