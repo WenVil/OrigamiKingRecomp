@@ -6,7 +6,7 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your extracted copy of Paper Mario: The Origami King (Nintendo Switch): the folder containing exefs/ and romfs/.",
+      "label": "Your extracted copy of Paper Mario: The Origami King v1.0.1 (Build ID E74395F066FD8CCB): the folder containing exefs/ and romfs/.",
       "role": "game",
       "formats": [
         {
@@ -60,7 +60,7 @@
       "game_path": "game_dir",
       "new": {
         "game_lang": "auto",
-        "background_input": "0"
+        "background_input": "1"
       }
     }
   ],
@@ -317,7 +317,7 @@
       "id": "upscaler",
       "label": "Upscaling",
       "group": "Display",
-      "help": "How a lower internal resolution scales up to the window. AMD FSR 1 sharpens edges; Auto picks per GPU.",
+      "help": "How a lower internal resolution scales up to the window. Auto picks Bilinear for Origami King; AMD FSR 1 adds edge sharpening.",
       "choices": [
         {
           "label": "Auto",
@@ -581,7 +581,7 @@
         }
       ],
       "defaults": {
-        "game_lang": "zh-Hans"
+        "game_lang": "auto"
       }
     },
     {
@@ -764,14 +764,14 @@
         }
       ],
       "defaults": {
-        "vk_copy_vertices": "1"
+        "vk_copy_vertices": "0"
       }
     },
     {
       "id": "vk_gpu_overlap",
       "label": "GPU overlap synchronization",
       "group": "Advanced",
-      "help": "Overlaps frame fences with write-watch snapshots for higher throughput.",
+      "help": "Overlaps frame fences with write-watch snapshots. Off by default for Origami King (VAMM ALIAS_BASE protection).",
       "choices": [
         {
           "label": "On",
@@ -787,7 +787,7 @@
         }
       ],
       "defaults": {
-        "vk_gpu_overlap": "1"
+        "vk_gpu_overlap": "0"
       }
     }
   ],

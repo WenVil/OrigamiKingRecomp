@@ -16,6 +16,7 @@ Derived from `13SentinelsRecomp` (MIT) and upstream `LASRecomp` (MIT).
 | **Vulkan Memory Allocator (VMA)** | MSYS2 `vulkan-memory-allocator` | **MIT** | https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator | GPU memory allocator compiled into `runtime/nvn/vulkan/vma.cpp`. |
 | **shaderc** (`libshaderc_shared.dll`) | 2026.x | **Apache-2.0** | https://github.com/google/shaderc | Runtime GLSL-to-SPIR-V compiler dynamically linked from MSYS2 UCRT64 (`https://packages.msys2.org`). |
 | **FFmpeg** (`avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swscale-10.dll`) | **9.0.2** | **LGPLv2.1+** | https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz | Unmodified official FFmpeg 9.0.2 source built in LGPL-only mode via MSYS2 UCRT64 (`tools/build_deps_windows.sh`, without `--enable-gpl` / `x264` / `x265` / `xvid` / `postproc`). |
+| **Zstandard (`libzstd.a`)** | **1.5.7** | **BSD-3-Clause / GPL-2.0** (dual) | https://github.com/facebook/zstd | Statically linked decompression library from MSYS2 UCRT64 (`mingw-w64-ucrt-x86_64-zstd`), used in `runtime/nvn/shader_prep.c` for `.bfsha.zst` / `.ptcl.zst` compute shader pre-warming under BSD-3-Clause terms. |
 | **SMAA** | 2013 master (`third_party/smaa/`) | **MIT** | https://github.com/iryoku/smaa | Reference anti-aliasing shader and lookup textures. |
 | **Ryujinx ASTC Decoder** | `third_party/ryujinx/` | **MIT** | https://github.com/Ryujinx/Ryujinx | ASTC texture decoding helper (`Copyright (c) Ryujinx Team and Contributors`). |
 
