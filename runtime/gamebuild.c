@@ -236,28 +236,49 @@ static void read_gen_log(Gen *g) {
     }
 }
 
-static void log_tail(const char *path, char *out, size_t n) {  // the last line of a log (an error message)
-    out[0] = 0;
+static bool running_under_wine(void) {
+#ifdef _WIN32
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt && GetProcAddress(nt, "wine_get_version") != NULL;
+#else
+    return false;
+#endif
+}
+
+static void read_log_tail_buf(const char *path, char *buf, size_t cap) {
+    buf[0] = 0;
     FILE *f = gb_fopen(path, "rb");
     if (!f) return;
-    char buf[4096];
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
-    fseek(f, size > (long)sizeof buf - 1 ? size - (long)sizeof buf + 1 : 0, SEEK_SET);
-    size_t k = fread(buf, 1, sizeof buf - 1, f);
+    fseek(f, size > (long)cap - 1 ? size - (long)cap + 1 : 0, SEEK_SET);
+    size_t k = fread(buf, 1, cap - 1, f);
     fclose(f);
     buf[k] = 0;
-    while (k && (buf[k - 1] == '\n' || buf[k - 1] == '\r')) buf[--k] = 0;
-    char *nl = strrchr(buf, '\n');
-    snprintf(out, n, "%s", nl ? nl + 1 : buf);
+}
+
+static void tail_line_from_buf(const char *buf, char *out, size_t n) {
+    out[0] = 0;
+    size_t k = strlen(buf);
+    while (k && (buf[k - 1] == '\n' || buf[k - 1] == '\r')) k--;
+    const char *nl = NULL;
+    for (size_t i = k; i > 0; i--) {
+        if (buf[i - 1] == '\n') { nl = buf + i; break; }
+    }
+    const char *src = nl ? nl : buf;
+    size_t len = k - (size_t)(src - buf);
+    if (len >= n) len = n - 1;
+    memcpy(out, src, len);
+    out[len] = 0;
 }
 
 // A helper that failed (plat_proc_wait's r != 0): its log's last line for our log, and how it ended when that says
 // nothing or a signal ended it (the system killing it for memory writes nothing). A signal also gives the player why.
-static bool g_killed, g_cfg_stopped;
-static void helper_failed(const char *what, int r, const char *log, char *why, size_t why_size) {
-    char last[300], how[120] = "";
-    log_tail(log, last, sizeof last);
+static bool g_killed, g_cfg_stopped, g_wine_zig_failed;
+static void helper_failed(const char *what, int r, const char *log, bool zig_compile, char *why, size_t why_size) {
+    char buf[4096], last[300], how[120] = "";
+    read_log_tail_buf(log, buf, sizeof buf);
+    tail_line_from_buf(buf, last, sizeof last);
 #ifndef _WIN32
     if (r > PLAT_PROC_SIGNALED) {
         int sig = r - PLAT_PROC_SIGNALED;
@@ -280,10 +301,29 @@ static void helper_failed(const char *what, int r, const char *log, char *why, s
         snprintf(how, sizeof how, "exit status %d", r);
     }
     LOG("[gamebuild] %s failed: %s%s%s\n", what, how, how[0] && last[0] ? ": " : "", last);
+    if (zig_compile && (strstr(buf, "manifest_create") != NULL || strstr(buf, "checking cache failed") != NULL)) {
+        g_wine_zig_failed = true;
+        LOG("[gamebuild] Wine/Proton zig.exe cache manifest failure detected (WineHQ #59935, wine=%d)\n",
+            running_under_wine() ? 1 : 0);
+        snprintf(why, why_size,
+                 "Wine/Proton hit Zig cache bug (WineHQ #59935: manifest_create Unexpected). "
+                 "Compile on Windows and copy lasgame_*.dll + .id, or set LARECOMP_CC.");
+    } else if (zig_compile && running_under_wine()) {
+        g_wine_zig_failed = true;
+        LOG("[gamebuild] zig.exe failed under Wine/Proton (last: %s)\n", last);
+        snprintf(why, why_size,
+                 "Zig compilation failed under Wine/Proton (%s). "
+                 "Compile on Windows and copy lasgame_*.dll + .id, or set LARECOMP_CC.",
+                 last[0] ? last : "see origamikingrecomp.log");
+    } else if (!g_killed && last[0] && why_size > 0) {
+        size_t wl = strlen(why);
+        if (wl + 4 < why_size) snprintf(why + wl, why_size - wl, ": %s", last);
+    }
 }
 
 bool gamebuild_killed(void) { return g_killed; }
 bool gamebuild_cfg_stopped(void) { return g_cfg_stopped; }
+bool gamebuild_wine_zig_failed(void) { return g_wine_zig_failed; }
 
 // ------------------------------------------------------------------ compiling
 typedef struct {
@@ -386,7 +426,7 @@ bool gamebuild_run_into(const char *game_dir, const char *cache_dir, const GameB
     uint64_t t0 = plat_now_ns();
     static bool registered;
     if (!registered) registered = true, atexit(end_all);
-    g_killed = false, g_cfg_stopped = false;
+    g_killed = false, g_cfg_stopped = false, g_wine_zig_failed = false;
     char exefs_dir[1100];
     if (!build_cache_find_exefs(game_dir, exefs_dir, sizeof exefs_dir) ||
         !compute_full_id_in_exefs(exefs_dir, g_full_id, sizeof g_full_id)) {
@@ -526,7 +566,7 @@ bool gamebuild_run_into(const char *game_dir, const char *cache_dir, const GameB
                         char what[64];
                         snprintf(what, sizeof what, "generator (%s)", g->name);
                         snprintf(why, why_size, "the game code couldn't be prepared");
-                        helper_failed(what, r, g->log, why, why_size);
+                        helper_failed(what, r, g->log, false, why, why_size);
 #ifdef _WIN32
                         if (r == PLAT_PROC_FAST_FAIL) g_cfg_stopped = true;  // (#337)
 #endif
@@ -577,7 +617,7 @@ bool gamebuild_run_into(const char *game_dir, const char *cache_dir, const GameB
                 char what[1200];
                 snprintf(what, sizeof what, "compiling %s", u->src);
                 snprintf(why, why_size, "the game code didn't compile");
-                helper_failed(what, r, u->log, why, why_size);
+                helper_failed(what, r, u->log, t.zig, why, why_size);
                 ok = false;
             } else if (!build_cache_save_object(cache, u->stem, u->src, u->source_hash, why, why_size)) {
                 ok = false;
@@ -667,7 +707,7 @@ bool gamebuild_run_into(const char *game_dir, const char *cache_dir, const GameB
             ok = false;
         } else if (r != 0) {
             snprintf(why, why_size, "the game code didn't link");
-            helper_failed("linking", r, log, why, why_size);
+            helper_failed("linking", r, log, false, why, why_size);
             ok = false;
         }
     }

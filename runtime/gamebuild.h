@@ -29,6 +29,8 @@ const char *gamebuild_cache_dir(const char *game_dir, char *out, size_t cap);
 bool gamebuild_killed(void);
 // After a failed gamebuild_run: Windows security settings (Control Flow Guard) stopped the generator (#337).
 bool gamebuild_cfg_stopped(void);
+// After a failed gamebuild_run: Wine/Proton hit Zig's cache manifest failure (WineHQ #59935).
+bool gamebuild_wine_zig_failed(void);
 // The generator and the compiler are there (shipped builds; a source checkout with tools/venv and clang).
 bool gamebuild_available(void);
 

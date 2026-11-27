@@ -81,7 +81,7 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 }
 #endif
 
-#define LARECOMP_VERSION "v0.1.0-beta.1"
+#define LARECOMP_VERSION "v0.1.0-beta.2"
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }
 
 extern "C" int g_start_screen;
@@ -910,7 +910,8 @@ extern "C" void launcher_run(const char *initial_root, bool *out_prepared) {
                     g_bld.status_notice = ui_tr(STR_BUILD_DONE_OK);
                     g_bld.notice_is_err = false;
                 } else {
-                    g_bld.status_notice = std::string(ui_tr(STR_BUILD_DONE_FAIL_PFX)) + err;
+                    g_bld.status_notice = std::string(ui_tr(STR_BUILD_DONE_FAIL_PFX)) +
+                                          (gamebuild_wine_zig_failed() ? std::string(ui_tr(STR_BUILD_WINE_ZIG_FAIL)) : err);
                     g_bld.notice_is_err = true;
                 }
                 g_bld.auto_launch = false;

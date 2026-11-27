@@ -8,7 +8,7 @@
 
 ## 1. 项目简介、公测定位与版权声明
 
-- **当前版本阶段：** **`v0.1.0-beta.1`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+- **当前版本阶段：** **`v0.1.0-beta.2`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
 - **唯一支持的游戏版本：** **`v1.0.1`**
   - Title ID：`0100A3900C3E2000`
   - `exefs/main` Build ID：`E74395F066FD8CCB51EC17B39B3DA2C8CF520089`（短前缀：`E74395F066FD8CCB`）
@@ -27,8 +27,8 @@
 - **处理器：** 支持 **AVX2** 指令集的 x86-64 CPU（`-march=x86-64-v3`，启动时自动检测）
 - **显卡：** 支持 **Vulkan 1.3** 的显卡及最新官方驱动（系统 `vulkan-1.dll`）
 
-### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.1-windows.zip`）
-1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.1-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
+### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.2-windows.zip`）
+1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.2-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
 2. **启动程序**：双击 `OrigamiKingRecomp.exe` *(**无需安装 MSYS2、Python 或任何外部编译器** —— 发行包已内置独立 `lasgen` 代码生成器与精简预构建 `Zig 0.17.0` 工具链；亦内置 [`recomplauncher.json`](recomplauncher.json) 支持 RecompLauncher 一键接入)*。
 3. **选择游戏目录**：点击浏览并选择已解包好的文件夹（需直接包含 `exefs/` 与 `romfs/` 子目录）。
 4. **等待一次性本机重编译**：首次启动将全自动把你自备的 Switch 机器码重编译为原生 `lasgame_E74395F066FD8CCB.dll`。
@@ -162,6 +162,8 @@ bash tools/test_spirv_val.sh
 ### 常见问题排查与 Issue 反馈清单
 - **日志与配置文件位置**：运行日志 `origamikingrecomp.log`（含最多 5 份轮转备份 `origamikingrecomp-backup-*.log`）生成于可执行程序同级目录；设置保存于数据目录下的 `origamiking.ini`。
 - **无法识别游戏目录**：确认选择的是**已解包文件夹**且内部直接包含 `exefs/`（含 `v1.0.1` 的 `main` / `main.npdm`）与 `romfs/`，不要直接选择未解包的 `.nsp` / `.xci` 镜像文件。
+- **AMD 显卡游戏画面全黑（仅 F1 菜单与声音正常）**：请先更新 AMD Adrenalin 官方驱动至最新版本。`v0.1.0-beta.2` 起已在 AMD Windows 默认关闭 `VK_EXT_vertex_input_dynamic_state`、修复 `host_import_ptr` 内存类型求交并补全非 64 KiB 对齐 VAMM 缓冲回退；若仍偶发异常，请随附包含启动期 `[vk] diag:` 汇总行的 `origamikingrecomp.log` 反馈（调试期亦可用 `LARECOMP_VK_DYN_VERTEX=1` 或 `LARECOMP_VK_VCACHE=0` 交叉对比）。
+- **Linux 下通过 Wine / Proton 运行报 `manifest_create Unexpected`**：发行包内置 `zig.exe`（0.17.0）在 Wine/Proton 下创建编译缓存清单时会触发已知上游缺陷（**WineHQ Bug #59935**）。临时方案：① 在 Windows 电脑完成一次编译，将生成的 `lasgame_E74395F066FD8CCB.dll` 与 `lasgame_E74395F066FD8CCB.dll.id` 直接复制到游戏或数据目录免编译运行；② 或设置环境变量 `LARECOMP_CC` 指向兼容编译器；③ 亦可关注后续 `v0.2.0` 原生 Linux 发行版。
 - **提交有效 Issue 请随附以下信息**：
   1. 复现问题当次生成的 **`origamikingrecomp.log`** 日志文件；
   2. 你的 **显卡型号与显存大小**（如 RTX 3050 4GB）；

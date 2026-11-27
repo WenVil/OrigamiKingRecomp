@@ -36,6 +36,7 @@ typedef struct {
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, dmabuf, depth_bounds, depth_clamp;
+    bool shader_int64, storage_write_no_fmt, gc_lazy;
     // VK_EXT_vertex_input_dynamic_state (exec.c): the vertex layout is set per draw (vkCmdSetVertexInputEXT), not
     // baked into each pipeline - fewer pipelines. Off: no extension / feature, or LARECOMP_VK_DYN_VERTEX=0.
     bool vids;
@@ -62,6 +63,7 @@ typedef struct {
     VkImageView sc_views[8];
 } VkG;
 void vk_log_memory(const char *why);  // (device.c: per-heap budget and use, at start and on allocation failures)
+void vk_log_diag(void);
 extern VkG g_vk;
 
 // ---- submissions (exec.c)

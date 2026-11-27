@@ -8,7 +8,7 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 ## 1. Overview, Public Beta Status & Legal Notice
 
-- **Release Stage:** **`v0.1.0-beta.1` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+- **Release Stage:** **`v0.1.0-beta.2` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
 - **Supported Game Version:** **v1.0.1 only**
   - Title ID: `0100A3900C3E2000`
   - `exefs/main` Build ID: `E74395F066FD8CCB51EC17B39B3DA2C8CF520089` (short prefix: `E74395F066FD8CCB`)
@@ -27,8 +27,8 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 - **CPU:** x86-64 with **AVX2** support (`-march=x86-64-v3`, verified at startup)
 - **GPU:** Vulkan **1.3** capable graphics card and up-to-date driver (`vulkan-1.dll`)
 
-### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.1-windows.zip`)
-1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.1-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
+### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.2-windows.zip`)
+1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.2-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
 2. **Launch** `OrigamiKingRecomp.exe` directly *(no MSYS2, Python, Clang, or external compiler required — frozen `lasgen/` and slimmed `zig/` are bundled; also compatible with RecompLauncher via [`recomplauncher.json`](recomplauncher.json))*.
 3. **Select your game folder** containing the pre-extracted `exefs/` and `romfs/` subdirectories.
 4. **Wait for one-time local static recompilation** to generate and compile `lasgame_E74395F066FD8CCB.dll` on your machine.
@@ -162,6 +162,8 @@ Standalone host C unit tests (`tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`
 ### Troubleshooting Quick Checks
 - **Runtime Log & Settings Files:** `origamikingrecomp.log` (plus up to 5 rotating `origamikingrecomp-backup-*.log`) is written next to `OrigamiKingRecomp.exe`; settings are saved to `origamiking.ini` in the data folder.
 - **Startup Refuses Game Files:** Confirm your chosen folder directly contains `exefs/` (with `main` / `main.npdm` for **v1.0.1**) and `romfs/`, rather than an unextracted `.nsp` / `.xci` archive.
+- **AMD GPU Black Screen (`F1` Menu & Audio Work, Game Picture Black):** Update to the latest AMD Adrenalin Vulkan drivers. In `v0.1.0-beta.2+`, `VK_EXT_vertex_input_dynamic_state` is disabled by default on AMD Windows, `host_import_ptr` memory type intersection is fixed, and sub-64 KiB VAMM regions fall back safely. If you still see a black game view, attach `origamikingrecomp.log` (including the `[vk] diag:` startup line); you can also test setting `LARECOMP_VK_DYN_VERTEX=1` or `LARECOMP_VK_VCACHE=0`.
+- **Wine / Proton `zig.exe cc` Build Error (`manifest_create Unexpected`):** Bundled `zig.exe` 0.17.0 can fail cache manifest creation under Wine/Proton (**WineHQ Bug #59935**). Workarounds: compile once on a Windows machine and copy the generated `lasgame_E74395F066FD8CCB.dll` + `lasgame_E74395F066FD8CCB.dll.id` into your game or data folder, point `LARECOMP_CC` to a compatible Windows compiler, or wait for the native Linux release (`v0.2.0`).
 - **How to Report a Bug Effectively:** Please attach:
   1. `origamikingrecomp.log` from the session where the issue occurred,
   2. Your GPU model and VRAM capacity (e.g., 4 GB / 8 GB),

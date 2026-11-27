@@ -156,8 +156,15 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 
 VkShaderModule vk_module(const uint32_t *spv, size_t nwords) {
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nwords * 4, .pCode = spv};
-    VkShaderModule m;
-    return vkCreateShaderModule(g_vk.dev, &ci, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(g_vk.dev, &ci, NULL, &m);
+    if (r != VK_SUCCESS) {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 32)
+            LOG("[vk] vkCreateShaderModule failed: res=%d (words=%zu, bytes=%zu)\n", (int)r, nwords, nwords * 4);
+        return VK_NULL_HANDLE;
+    }
+    return m;
 }
 
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name) {
@@ -166,6 +173,7 @@ VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name) {
     if (!spv) return VK_NULL_HANDLE;
     VkShaderModule m = vk_module(spv, n);
     free(spv);
+    if (!m) LOG("[vk] shader module creation failed for '%s' (stage=%d)\n", name ? name : "?", stage);
     return m;
 }
 

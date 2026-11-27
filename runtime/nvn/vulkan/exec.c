@@ -29,6 +29,7 @@
 #include "../../game_addresses.h"
 
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
+static uint64_t stat_vamm_copy_fallbacks, stat_vamm_dropped;
 static _Atomic uint64_t hud_total_draws, hud_total_wait_ns;
 
 void vk_exec_hud_counters(uint64_t *draws, uint64_t *wait_ns) {
@@ -40,7 +41,7 @@ static uint32_t gc_shift;
 static uint32_t gmem_chunk_shift(void);
 static VkDescriptorSetLayout gmem_chunk_layout(void);
 static void gc_scan_pointers(const uint32_t *w, uint64_t bytes);
-static bool gc_lazy, vamm_mode;
+static bool gc_lazy, vamm_mode, g_vk_diag_deferred;
 static bool vamm_might_overlap(uint64_t addr, uint64_t size);
 static void vamm_unmap_sync(uint64_t addr, uint64_t size);
 static int gc_imported;
@@ -508,12 +509,15 @@ void vk_gpuprof_report(void) {
     gp_n = 0;
 }
 
+static void vamm_sync_copies(void);
+
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     vk_end_pass();
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
+    vamm_sync_copies();
     VkCommandBufferSubmitInfo cbs[2];
     int n = 0;
     vc_flush();
@@ -1031,6 +1035,12 @@ static const char *const skip_names[SK_N] = {
     "compute building", "compute failed", "topology", "debug skip list", "hidden on purpose"};
 static int log_skips = -1;  // (-1: not read yet: the first skip reads it)
 static uint64_t skip_n[SK_N];
+static _Atomic uint64_t stat_pipe_failed, stat_cs_failed, stat_prog_failed;
+static inline void skip_count_always(int why) {
+    if (why == SK_PIPE_FAILED) atomic_fetch_add_explicit(&stat_pipe_failed, 1, memory_order_relaxed);
+    else if (why == SK_CS_FAILED) atomic_fetch_add_explicit(&stat_cs_failed, 1, memory_order_relaxed);
+    else if (why == SK_PROG_FAILED) atomic_fetch_add_explicit(&stat_prog_failed, 1, memory_order_relaxed);
+}
 #define SKIP_TOP 32
 static struct { int why; uint64_t a, b, ha, hb, n, first_ns; } skip_top[SKIP_TOP];
 static int skip_ntop;
@@ -1055,8 +1065,8 @@ static void skip_note(int why, bool compute) {
     }
     skip_top[j].n++;
 }
-#define SKIP(why) do { stat_skipped++; if (log_skips) skip_note(why, false); } while (0)
-#define SKIP_CS(why) do { stat_skipped++; if (log_skips) skip_note(why, true); } while (0)
+#define SKIP(why) do { stat_skipped++; skip_count_always(why); if (log_skips) skip_note(why, false); } while (0)
+#define SKIP_CS(why) do { stat_skipped++; skip_count_always(why); if (log_skips) skip_note(why, true); } while (0)
 static void skip_log(void) {
     if (log_skips <= 0) return;
     uint64_t total = 0;
@@ -1137,6 +1147,19 @@ const char *renderer_stats(void) {
              atomic_exchange(&stat_compiles, 0), (unsigned long long)stat_feedback_copies, (double)stat_upload_bytes / 1048576.0,
              (unsigned long long)__atomic_exchange_n(&stat_deferred, 0, __ATOMIC_RELAXED), (unsigned long long)(stat_snap_bytes >> 10),
              (unsigned long long)stat_snap_copies);  // (overlap: SyncWaits returned early; storage copies made)
+    {
+        uint64_t pf = atomic_exchange_explicit(&stat_pipe_failed, 0, memory_order_relaxed);
+        uint64_t csf = atomic_exchange_explicit(&stat_cs_failed, 0, memory_order_relaxed);
+        uint64_t prf = atomic_exchange_explicit(&stat_prog_failed, 0, memory_order_relaxed);
+        if (pf || csf || prf || stat_vamm_copy_fallbacks || stat_vamm_dropped) {
+            size_t sn = strlen(stats_text);
+            snprintf(stats_text + sn, sizeof stats_text - sn,
+                     " | fail(pipe %llu cs %llu prog %llu) vamm(copy %llu drop %llu)",
+                     (unsigned long long)pf, (unsigned long long)csf, (unsigned long long)prf,
+                     (unsigned long long)stat_vamm_copy_fallbacks, (unsigned long long)stat_vamm_dropped);
+            if (pf) LOG("[vk] warning: SK_PIPE_FAILED=%llu in last interval\n", (unsigned long long)pf);
+        }
+    }
     stat_feedback_copies = stat_upload_bytes = stat_snap_bytes = stat_snap_copies = 0;
     {
         extern void vk_alias_stats(void);
@@ -1289,6 +1312,7 @@ void vk_exec_init(void) {
     // If launched via the UI start screen before game_version_select(), defer until translation/bind runs.
     kernel_vamm_unmap_hook(vamm_might_overlap, vamm_unmap_sync);
     if (game_version()) gmem_chunk_shift();
+    else g_vk_diag_deferred = true;
     // The command buffers of every slot, from the pool, before the recorder thread exists: from then on the pool and
     // the buffers are the recorder's (begun, recorded, ended and submitted in packet order)
     for (int i = 0; i < SUBS; i++) {
@@ -1954,9 +1978,10 @@ static void compile_program(void *arg) {
 // Translates both stages (false: failed, logged). Holds the translator for the whole program.
 static bool translate_program_now(Prog *p) {
     uint32_t sh = gmem_chunk_shift();
-    maxwell_gmem_vamm = vamm_mode;
-    maxwell_gmem_base = vamm_mode ? ALIAS_BASE : HEAP_BASE;
-    maxwell_gmem_size = vamm_mode ? ALIAS_SIZE : HEAP_MAX;
+    bool vamm_active = vamm_mode && gc_lazy;
+    maxwell_gmem_vamm = vamm_active;
+    maxwell_gmem_base = vamm_active ? ALIAS_BASE : HEAP_BASE;
+    maxwell_gmem_size = vamm_active ? ALIAS_SIZE : HEAP_MAX;
     maxwell_gmem_chunk_shift = sh;
     pthread_mutex_lock(&translate_lock);
     p->vi = maxwell_translate((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], STAGE_VERTEX, &p->vkey);
@@ -3591,36 +3616,115 @@ static VkBuffer gmem_buf;
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
 
+static uint32_t host_import_cached_mask(void) {
+    static uint32_t mask;
+    static int init;
+    if (!init) {
+        VkPhysicalDeviceMemoryProperties mprops;
+        vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mprops);
+        uint32_t m = 0;
+        const VkMemoryPropertyFlags want =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < mprops.memoryTypeCount && i < 32; i++)
+            if ((mprops.memoryTypes[i].propertyFlags & want) == want) m |= (1u << i);
+        mask = m;
+        init = 1;
+    }
+    return mask;
+}
+
+static void host_import_log_fail(const char *step, VkResult r, const void *host, uint64_t size, uint32_t req_bits,
+                                 uint32_t mp_bits, bool bda) {
+    static int fail_logs;
+    if (fail_logs++ < 32)
+        LOG("[vk] host_import_ptr failed (%s): res=%d host=%p size=%llu reqBits=%#x mpBits=%#x bda=%d\n",
+            step, (int)r, host, (unsigned long long)size, (unsigned)req_bits, (unsigned)mp_bits, bda ? 1 : 0);
+}
+
 // Host memory [host, host + size) as a buffer (VK_EXT_external_memory_host; page-aligned). The allocation's result:
 // out of memory tells whole_import_probe_oom to go lazy.
 static VkResult host_import_ptr(void *host, uint64_t size, VkBuffer *out_buf, VkDeviceMemory *out_mem, bool bda) {
     PFN_vkGetMemoryHostPointerPropertiesEXT props =
         (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
-    VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (!props || props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &mp) != VK_SUCCESS || !mp.memoryTypeBits)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = host};
-    VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &imp, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = bda ? (void *)&fl : (void *)&imp, .allocationSize = size,
-                               .memoryTypeIndex = (uint32_t)__builtin_ctz(mp.memoryTypeBits)};
-    VkDeviceMemory mem;
-    VkResult r = vkAllocateMemory(g_vk.dev, &ai, NULL, &mem);
-    if (r != VK_SUCCESS) return r;
+    if (!props) {
+        host_import_log_fail("no_fn", VK_ERROR_EXTENSION_NOT_PRESENT, host, size, 0, 0, bda);
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
     VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
                                            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       (bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
-    VkBuffer buf;
-    r = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
-    if (r != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); return r; }
-    r = vkBindBufferMemory(g_vk.dev, buf, mem, 0);
-    if (r != VK_SUCCESS) { vkDestroyBuffer(g_vk.dev, buf, NULL); vkFreeMemory(g_vk.dev, mem, NULL); return r; }
-    *out_buf = buf;
-    *out_mem = mem;
-    return VK_SUCCESS;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkResult r = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
+    if (r != VK_SUCCESS) {
+        host_import_log_fail("create_buffer", r, host, size, 0, 0, bda);
+        return r;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g_vk.dev, buf, &req);
+    VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    r = props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &mp);
+    if (r != VK_SUCCESS || !mp.memoryTypeBits) {
+        host_import_log_fail("host_props", r != VK_SUCCESS ? r : VK_ERROR_INITIALIZATION_FAILED, host, size,
+                             req.memoryTypeBits, mp.memoryTypeBits, bda);
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        return r != VK_SUCCESS ? r : VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (req.size > size) {
+        host_import_log_fail("req_size_gt_host", VK_ERROR_OUT_OF_HOST_MEMORY, host, size,
+                             req.memoryTypeBits, mp.memoryTypeBits, bda);
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    uint32_t compat = mp.memoryTypeBits & req.memoryTypeBits;
+    if (!compat) {
+        host_import_log_fail("mem_type_intersect", VK_ERROR_INITIALIZATION_FAILED, host, size,
+                             req.memoryTypeBits, mp.memoryTypeBits, bda);
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t cached = host_import_cached_mask();
+    uint32_t passes[2] = {compat & cached, compat & ~cached};
+    const char *last_step = "alloc_memory";
+    VkResult last_r = VK_ERROR_INITIALIZATION_FAILED;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t mask = passes[pass];
+        while (mask) {
+            uint32_t idx = (uint32_t)__builtin_ctz(mask);
+            mask &= mask - 1;
+            VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                                                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                    .pHostPointer = host};
+            VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &imp,
+                                            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                       .pNext = bda ? (void *)&fl : (void *)&imp,
+                                       .allocationSize = size,
+                                       .memoryTypeIndex = idx};
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            r = vkAllocateMemory(g_vk.dev, &ai, NULL, &mem);
+            if (r != VK_SUCCESS) {
+                last_step = "alloc_memory";
+                last_r = r;
+                continue;
+            }
+            r = vkBindBufferMemory(g_vk.dev, buf, mem, 0);
+            if (r != VK_SUCCESS) {
+                vkFreeMemory(g_vk.dev, mem, NULL);
+                last_step = "bind_memory";
+                last_r = r;
+                continue;
+            }
+            *out_buf = buf;
+            *out_mem = mem;
+            return VK_SUCCESS;
+        }
+    }
+    host_import_log_fail(last_step, last_r, host, size, req.memoryTypeBits, mp.memoryTypeBits, bda);
+    vkDestroyBuffer(g_vk.dev, buf, NULL);
+    return last_r;
 }
 // Heap bytes [off, off + size) as a buffer (a page-aligned range of the mapped heap).
 static bool host_import(uint64_t off, uint64_t size, VkBuffer *out_buf, VkDeviceMemory *out_mem, bool bda) {
@@ -4013,6 +4117,7 @@ static uint64_t gc_remembered_heap;   // the heap size the remembered chunks wer
 
 // Sparse VAMM host-imported spans (each inside ONE 16 MiB bucket [c0, c1) of ALIAS_BASE..ALIAS_BASE+ALIAS_SIZE).
 #define VIMP_MAX 1024
+static int vamm_copy_count;
 typedef struct {
     uint64_t addr, size;
     VkBuffer buf;
@@ -4020,6 +4125,8 @@ typedef struct {
     uint64_t bda;
     uint64_t last_seq;
     uint32_t id;
+    void *mapped;
+    uint32_t copy_gen;
 } VImp;
 static VImp vimp[VIMP_MAX];
 static int nvimp;
@@ -4112,6 +4219,8 @@ static void gmem_chunk_decide(void) {
             maxwell_gmem_lazy = false;
         }
         gc_shift_decided = (int)gc_shift;
+        g_vk.gc_lazy = gc_lazy;
+        if (g_vk_diag_deferred) { g_vk_diag_deferred = false; vk_log_diag(); }
         return;
     }
     int shift;
@@ -4152,6 +4261,8 @@ static void gmem_chunk_decide(void) {
     if (shift) LOG("[vk] guest heap bound to shaders in %llu MB %s (storage buffers up to %llu MB here)\n",
                    (unsigned long long)(1ull << shift) >> 20, gc_lazy ? "chunks, imported as the game binds them" : "windows", (unsigned long long)lim >> 20);
     gc_shift_decided = shift;
+    g_vk.gc_lazy = gc_lazy;
+    if (g_vk_diag_deferred) { g_vk_diag_deferred = false; vk_log_diag(); }
 }
 
 // The heap mapped so far, as the imports see it (SetHeapSize; pages beyond it don't exist yet).
@@ -4207,6 +4318,171 @@ static void snap_ring_import_tail(void) {
 // 8-byte-aligned word pair that happens to look like a heap address imports a chunk for nothing: bounded, and logged.
 #define GC_SCAN_MAX 48
 static int gc_scan_warned;
+static bool vimp_covers_locked(uint64_t cur, uint64_t end) {
+    while (cur < end) {
+        uint64_t next = cur;
+        for (int i = 0; i < nvimp; i++) {
+            if (vimp[i].addr <= cur && vimp[i].addr + vimp[i].size > cur) {
+                uint64_t e = vimp[i].addr + vimp[i].size;
+                if (e > next) next = e;
+            }
+        }
+        if (next == cur) break;
+        cur = next;
+    }
+    return cur >= end;
+}
+
+static VkResult vamm_alloc_copy_buf(uint64_t addr, uint64_t size, VkBuffer *out_buf, VkDeviceMemory *out_mem, void **out_mapped) {
+    VkBufferCreateInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkResult r = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
+    if (r != VK_SUCCESS) return r;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g_vk.dev, buf, &req);
+    static VkPhysicalDeviceMemoryProperties mprops;
+    static int mprops_ok;
+    if (!mprops_ok) { vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mprops); mprops_ok = 1; }
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t vis = 0, cached = 0;
+    for (uint32_t i = 0; i < mprops.memoryTypeCount && i < 32; i++) {
+        if ((req.memoryTypeBits & (1u << i)) && (mprops.memoryTypes[i].propertyFlags & want) == want) {
+            vis |= (1u << i);
+            if (mprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) cached |= (1u << i);
+        }
+    }
+    uint32_t order[2] = {cached, vis & ~cached};
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t mask = order[pass];
+        while (mask) {
+            uint32_t idx = (uint32_t)__builtin_ctz(mask);
+            mask &= mask - 1;
+            VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                            .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+            VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
+                                       .allocationSize = req.size, .memoryTypeIndex = idx};
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            r = vkAllocateMemory(g_vk.dev, &ai, NULL, &mem);
+            if (r != VK_SUCCESS) continue;
+            r = vkBindBufferMemory(g_vk.dev, buf, mem, 0);
+            if (r != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); continue; }
+            void *mapped = NULL;
+            r = vkMapMemory(g_vk.dev, mem, 0, size, 0, &mapped);
+            if (r != VK_SUCCESS || !mapped) { vkFreeMemory(g_vk.dev, mem, NULL); continue; }
+            memcpy(mapped, (const void *)(uintptr_t)addr, (size_t)size);
+            *out_buf = buf;
+            *out_mem = mem;
+            *out_mapped = mapped;
+            return VK_SUCCESS;
+        }
+    }
+    vkDestroyBuffer(g_vk.dev, buf, NULL);
+    return r != VK_SUCCESS ? r : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static uint32_t vc_gen_snapshot(void);
+
+static void vamm_insert_imp(uint64_t lo, uint64_t hi, VkBuffer buf, VkDeviceMemory mem, uint64_t bda, void *mapped,
+                            uint32_t copy_gen) {
+    pthread_mutex_lock(&vimp_lock);
+    bool dup = false;
+    for (int i = 0; i < nvimp; i++)
+        if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { dup = true; break; }
+    if (dup) {
+        pthread_mutex_unlock(&vimp_lock);
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        vkFreeMemory(g_vk.dev, mem, NULL);
+        return;
+    }
+    for (int i = nvimp - 1; i >= 0; i--) {
+        if (vimp[i].addr < hi && vimp[i].addr + vimp[i].size > lo) {
+            if (mapped && vimp[i].mapped) {
+                uint64_t o0 = lo > vimp[i].addr ? lo : vimp[i].addr;
+                uint64_t o1 = hi < vimp[i].addr + vimp[i].size ? hi : vimp[i].addr + vimp[i].size;
+                if (o1 > o0)
+                    memcpy((uint8_t *)mapped + (o0 - lo), (const uint8_t *)vimp[i].mapped + (o0 - vimp[i].addr),
+                           (size_t)(o1 - o0));
+            }
+            if (vimp[i].mapped) vamm_copy_count--;
+            vk_defer_buffer(vimp[i].buf, vimp[i].mem);
+            gc_imported_bytes -= vimp[i].size;
+            gc_imported--;
+            vimp[i] = vimp[--nvimp];
+        }
+    }
+    if (nvimp < VIMP_MAX) {
+        uint32_t id = vimp_next_id++;
+        if (!id) id = vimp_next_id++;
+        vimp[nvimp++] = (VImp){lo, hi - lo, buf, mem, bda, vk_pending_seq(), id, mapped, copy_gen};
+        if (mapped) vamm_copy_count++;
+        gc_imported++;
+        gc_imported_bytes += (hi - lo);
+        gc_gen++;
+    } else {
+        static int full_warned;
+        if (!full_warned++) LOG("[vk] VAMM import table full (%d)\n", VIMP_MAX);
+        vk_defer_buffer(buf, mem);
+    }
+    pthread_mutex_unlock(&vimp_lock);
+}
+
+static void vamm_add_copy_span(uint64_t lo, uint64_t hi, uint64_t align, const char *why) {
+    if (hi <= lo) return;
+    pthread_mutex_lock(&vimp_lock);
+    bool have = vimp_covers_locked(lo, hi);
+    pthread_mutex_unlock(&vimp_lock);
+    if (have) return;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *mapped = NULL;
+    VkResult r = vamm_alloc_copy_buf(lo, hi - lo, &buf, &mem, &mapped);
+    if (r != VK_SUCCESS) {
+        stat_vamm_dropped++;
+        static int drop_warned;
+        if (drop_warned++ < 16)
+            LOG("[vk] VAMM copy fallback %llx+%llx (%s, align=%llu) failed: res=%d\n",
+                (unsigned long long)lo, (unsigned long long)(hi - lo), why, (unsigned long long)align, (int)r);
+        return;
+    }
+    VkBufferDeviceAddressInfo ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
+    uint64_t bda = vkGetBufferDeviceAddress(g_vk.dev, &ai);
+    stat_vamm_copy_fallbacks++;
+    static int fb_logs;
+    if (fb_logs++ < 16)
+        LOG("[vk] VAMM copy fallback %llx+%llx (%s, align=%llu)\n",
+            (unsigned long long)lo, (unsigned long long)(hi - lo), why, (unsigned long long)align);
+    vamm_insert_imp(lo, hi, buf, mem, bda, mapped, vc_gen_snapshot());
+}
+
+static void vamm_import_span(uint64_t lo, uint64_t hi, uint64_t align) {
+    if (hi <= lo) return;
+    pthread_mutex_lock(&vimp_lock);
+    bool have = false;
+    for (int i = 0; i < nvimp; i++)
+        if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { have = true; break; }
+    pthread_mutex_unlock(&vimp_lock);
+    if (have) return;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkResult r = host_import_ptr((void *)(uintptr_t)lo, hi - lo, &buf, &mem, true);
+    if (r != VK_SUCCESS) {
+        static int warned;
+        if (warned++ < 16)
+            LOG("[vk] VAMM import %llx+%llx failed: res=%d\n",
+                (unsigned long long)lo, (unsigned long long)(hi - lo), (int)r);
+        if (hi - lo <= (4ull << 20)) vamm_add_copy_span(lo, hi, align, "import failed");
+        else stat_vamm_dropped++;
+        return;
+    }
+    VkBufferDeviceAddressInfo ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
+    uint64_t bda = vkGetBufferDeviceAddress(g_vk.dev, &ai);
+    vamm_insert_imp(lo, hi, buf, mem, bda, NULL, 0);
+}
+
 static void vamm_touch(uint64_t a, uint64_t sz) {
     if (!gc_lazy || !vamm_mode || !gc_shift) return;
     uint64_t vlo = ALIAS_BASE, vhi = ALIAS_BASE + ALIAS_SIZE;
@@ -4221,10 +4497,7 @@ static void vamm_touch(uint64_t a, uint64_t sz) {
         uint64_t b0 = vlo + (c << gc_shift), b1 = b0 + (1ull << gc_shift);
         uint64_t q0 = a > b0 ? a : b0, q1 = end < b1 ? end : b1;
         pthread_mutex_lock(&vimp_lock);
-        bool covered = false;
-        for (int i = 0; i < nvimp; i++) {
-            if (vimp[i].addr <= q0 && vimp[i].addr + vimp[i].size >= q1) { covered = true; break; }
-        }
+        bool covered = vimp_covers_locked(q0, q1);
         pthread_mutex_unlock(&vimp_lock);
         if (covered) continue;
         uint64_t addrs[32], sizes[32];
@@ -4232,55 +4505,21 @@ static void vamm_touch(uint64_t a, uint64_t sz) {
         for (int r = 0; r < nreg; r++) {
             uint64_t r0 = addrs[r], r1 = r0 + sizes[r];
             if (r1 <= q0 || r0 >= q1) continue;
-            uint64_t lo = (r0 + align - 1) & ~(align - 1);
-            uint64_t hi = r1 & ~(align - 1);
-            if (hi <= lo) continue;
-            pthread_mutex_lock(&vimp_lock);
-            bool have = false;
-            for (int i = 0; i < nvimp; i++)
-                if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { have = true; break; }
-            pthread_mutex_unlock(&vimp_lock);
-            if (have) continue;
-            VkBuffer buf = VK_NULL_HANDLE;
-            VkDeviceMemory mem = VK_NULL_HANDLE;
-            if (host_import_ptr((void *)(uintptr_t)lo, hi - lo, &buf, &mem, true) != VK_SUCCESS) {
-                static int warned;
-                if (warned++ < 8) LOG("[vk] VAMM import %llx+%llx failed\n", (unsigned long long)lo, (unsigned long long)(hi - lo));
+            if (align <= 4096) {
+                vamm_import_span(r0, r1, align);
                 continue;
             }
-            VkBufferDeviceAddressInfo ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
-            uint64_t bda = vkGetBufferDeviceAddress(g_vk.dev, &ai);
-            pthread_mutex_lock(&vimp_lock);
-            bool dup = false;
-            for (int i = 0; i < nvimp; i++)
-                if (vimp[i].addr <= lo && vimp[i].addr + vimp[i].size >= hi) { dup = true; break; }
-            if (dup) {
-                pthread_mutex_unlock(&vimp_lock);
-                vkDestroyBuffer(g_vk.dev, buf, NULL);
-                vkFreeMemory(g_vk.dev, mem, NULL);
-                continue;
-            }
-            for (int i = nvimp - 1; i >= 0; i--) {
-                if (vimp[i].addr < hi && vimp[i].addr + vimp[i].size > lo) {
-                    vk_defer_buffer(vimp[i].buf, vimp[i].mem);
-                    gc_imported_bytes -= vimp[i].size;
-                    gc_imported--;
-                    vimp[i] = vimp[--nvimp];
-                }
-            }
-            if (nvimp < VIMP_MAX) {
-                uint32_t id = vimp_next_id++;
-                if (!id) id = vimp_next_id++;
-                vimp[nvimp++] = (VImp){lo, hi - lo, buf, mem, bda, vk_pending_seq(), id};
-                gc_imported++;
-                gc_imported_bytes += (hi - lo);
-                gc_gen++;
+            // Never expand outside committed [r0, r1): import the aligned interior zero-copy and back any
+            // sub-align fragments inside [r0, r1) with HOST_VISIBLE | HOST_COHERENT + BDA copy buffers.
+            uint64_t a0 = (r0 + align - 1) & ~(align - 1);
+            uint64_t a1 = r1 & ~(align - 1);
+            if (a1 > a0) {
+                vamm_import_span(a0, a1, align);
+                if (r0 < a0 && a0 > q0 && r0 < q1) vamm_add_copy_span(r0, a0, align, "unaligned head");
+                if (r1 > a1 && r1 > q0 && a1 < q1) vamm_add_copy_span(a1, r1, align, "unaligned tail");
             } else {
-                static int full_warned;
-                if (!full_warned++) LOG("[vk] VAMM import table full (%d)\n", VIMP_MAX);
-                vk_defer_buffer(buf, mem);
+                vamm_add_copy_span(r0, r1, align, "sub-align region");
             }
-            pthread_mutex_unlock(&vimp_lock);
         }
     }
 }
@@ -4289,20 +4528,9 @@ static bool vamm_covers(uint64_t a, uint64_t sz) {
     if (!sz || a < ALIAS_BASE || a - ALIAS_BASE >= ALIAS_SIZE || sz > ALIAS_SIZE - (a - ALIAS_BASE)) return false;
     vamm_touch(a, sz);
     pthread_mutex_lock(&vimp_lock);
-    uint64_t cur = a, end = a + sz;
-    while (cur < end) {
-        uint64_t next = cur;
-        for (int i = 0; i < nvimp; i++) {
-            if (vimp[i].addr <= cur && vimp[i].addr + vimp[i].size > cur) {
-                uint64_t e = vimp[i].addr + vimp[i].size;
-                if (e > next) next = e;
-            }
-        }
-        if (next == cur) break;
-        cur = next;
-    }
+    bool ok = vimp_covers_locked(a, a + sz);
     pthread_mutex_unlock(&vimp_lock);
-    return cur >= end;
+    return ok;
 }
 
 static bool vamm_might_overlap(uint64_t addr, uint64_t size) {
@@ -4343,6 +4571,7 @@ static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
     for (int i = nvimp - 1; i >= 0 && ndead < 64; i--) {
         if (vimp[i].addr < end && vimp[i].addr + vimp[i].size > addr) {
             dead[ndead++] = vimp[i];
+            if (vimp[i].mapped) vamm_copy_count--;
             gc_imported_bytes -= vimp[i].size;
             gc_imported--;
             vimp[i] = vimp[--nvimp];
@@ -5128,6 +5357,13 @@ static inline uint8_t *pt_page_gpu(uint64_t p_addr, bool create) {
     return NULL;
 }
 
+static uint32_t vc_gen_snapshot(void) {
+    pthread_mutex_lock(&pt_lock);
+    uint32_t g = vc_gen;
+    pthread_mutex_unlock(&pt_lock);
+    return g;
+}
+
 static void vc_sync_unmaps(bool drop_vcache) {
     uint64_t ep = atomic_load(&vc_unmap_epoch);
     if (ep == vc_seen_unmap_epoch) return;
@@ -5161,6 +5397,78 @@ static void vc_sync_unmaps(bool drop_vcache) {
         }
     }
     pthread_mutex_unlock(&pt_lock);
+}
+
+static void vamm_sync_copies(void) {
+    if (!vamm_copy_count) return;
+    struct {
+        uint64_t addr, size;
+        void *mapped;
+        uint32_t id, copy_gen;
+    } list[VIMP_MAX];
+    int nlist = 0;
+    pthread_mutex_lock(&vimp_lock);
+    for (int i = 0; i < nvimp && nlist < VIMP_MAX; i++) {
+        if (!vimp[i].mapped) continue;
+        list[nlist].addr = vimp[i].addr;
+        list[nlist].size = vimp[i].size;
+        list[nlist].mapped = vimp[i].mapped;
+        list[nlist].id = vimp[i].id;
+        list[nlist].copy_gen = vimp[i].copy_gen;
+        nlist++;
+    }
+    pthread_mutex_unlock(&vimp_lock);
+    if (!nlist) return;
+    bool tracked = pt_vamm_init();
+    if (tracked) {
+        vc_sync_unmaps(false);
+        static uint64_t pages[4096];
+        for (int i = 0; i < nlist; i++) {
+            uint64_t lo = list[i].addr & ~(VC_PAGE - 1);
+            uint64_t hi = (list[i].addr + list[i].size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+            uint64_t pg = VC_PAGE;
+            int nw = plat_written_pages(lo, hi - lo, pages, 4096, &pg);
+            pthread_mutex_lock(&pt_lock);
+            uint32_t g = ++vc_gen;
+            if (nw < 0 || nw >= 4096) {
+                for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+                    uint32_t *gp = pt_page_gen(a, true);
+                    if (gp) *gp = g;
+                }
+            } else {
+                for (int k = 0; k < nw; k++) {
+                    uint32_t *gp = pt_page_gen(pages[k], true);
+                    if (gp) *gp = g;
+                }
+            }
+            for (uint64_t a = lo; a < hi; a += VC_PAGE) {
+                uint8_t *gpu = pt_page_gpu(a, false);
+                if (gpu && *gpu) continue;
+                uint32_t *gp = pt_page_gen(a, false);
+                uint32_t pgen = gp ? *gp : 0;
+                if (list[i].copy_gen && pgen <= list[i].copy_gen) continue;
+                uint64_t c0 = a > list[i].addr ? a : list[i].addr;
+                uint64_t c1 = a + VC_PAGE < list[i].addr + list[i].size ? a + VC_PAGE : list[i].addr + list[i].size;
+                if (c1 > c0)
+                    memcpy((uint8_t *)list[i].mapped + (c0 - list[i].addr), (const void *)(uintptr_t)c0, (size_t)(c1 - c0));
+            }
+            pthread_mutex_unlock(&pt_lock);
+            pthread_mutex_lock(&vimp_lock);
+            for (int k = 0; k < nvimp; k++)
+                if (vimp[k].id == list[i].id) { vimp[k].copy_gen = g; break; }
+            pthread_mutex_unlock(&vimp_lock);
+        }
+        return;
+    }
+    for (int i = 0; i < nlist; i++) {
+        uint64_t a = list[i].addr, end = a + list[i].size;
+        for (uint64_t p = a; p < end; p += VC_PAGE) {
+            uint64_t n = end - p < VC_PAGE ? end - p : VC_PAGE;
+            uint8_t *dst = (uint8_t *)list[i].mapped + (p - a);
+            const void *src = (const void *)(uintptr_t)p;
+            if (memcmp(dst, src, (size_t)n) != 0) memcpy(dst, src, (size_t)n);
+        }
+    }
 }
 
 // Texture upload checks (textures.c): may guest memory [addr, addr + size) have changed since generation `since`?
@@ -5481,6 +5789,7 @@ void vk_exec_reset(void) {
         vkFreeMemory(g_vk.dev, vimp[i].mem, NULL);
     }
     nvimp = 0;
+    vamm_copy_count = 0;
     pthread_mutex_unlock(&vimp_lock);
     gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
@@ -5829,9 +6138,10 @@ static uint64_t cs_content_key(uint64_t code_hash, const uint32_t local[3]) {
 
 static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint64_t addr) {
     uint32_t sh = gmem_chunk_shift();
-    maxwell_gmem_vamm = vamm_mode;
-    maxwell_gmem_base = vamm_mode ? ALIAS_BASE : HEAP_BASE;
-    maxwell_gmem_size = vamm_mode ? ALIAS_SIZE : HEAP_MAX;
+    bool vamm_active = vamm_mode && gc_lazy;
+    maxwell_gmem_vamm = vamm_active;
+    maxwell_gmem_base = vamm_active ? ALIAS_BASE : HEAP_BASE;
+    maxwell_gmem_size = vamm_active ? ALIAS_SIZE : HEAP_MAX;
     maxwell_gmem_chunk_shift = sh;
     ShaderKey k = {0};
     k.glsl = 1;
@@ -7393,8 +7703,15 @@ static VkPipeline present_pipeline(VkFormat fmt) {
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = present_layout};
-    VkPipeline p;
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
+    VkPipeline p = VK_NULL_HANDLE;
+    VkResult pr = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p);
+    if (pr != VK_SUCCESS || !p) {
+        static int logged;
+        if (logged++ < 8)
+            LOG("[vk] present_pipeline failed: res=%d fmt=%d (vs=present.vert fs=present.frag vids=%d)\n",
+                (int)pr, (int)fmt, g_vk.vids ? 1 : 0);
+        return VK_NULL_HANDLE;
+    }
     for (int i = 0; i < 4; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].p = p; break; }
     return p;
 }
@@ -7797,6 +8114,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     if (!upscaled) { pvc[4] *= fx; pvc[5] *= fy; pvc[6] *= fx; pvc[7] *= fy; }
     pv = pvc;
     VkPipeline p = present_pipeline(g_vk.sc_format);
+    if (!p) return;
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
@@ -7849,6 +8167,12 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     rec_CmdBeginRendering(cb, &ri);
     VkPipeline p = present_pipeline(VK_FORMAT_R8G8B8A8_UNORM);
+    if (!p) {
+        rec_CmdEndRendering(cb);
+        vkDestroyImageView(g_vk.dev, tv, NULL);
+        vmaDestroyImage(g_vk.vma, img, mem);
+        return;
+    }
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(b), VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet wr = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,

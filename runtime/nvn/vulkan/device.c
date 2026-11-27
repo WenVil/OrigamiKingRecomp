@@ -436,15 +436,20 @@ static void create_device(void) {
         const char *e = getenv("LARECOMP_VK_DYN_VERTEX");
         bool off = e && *e && !atoi(e);
         // Intel's frozen Windows driver for its older integrated GPUs (UHD 630, Ice Lake...: Vulkan 1.3.215 and older)
-        // draws nothing with it - a black picture (#8, #357); LARECOMP_VK_DYN_VERTEX=1 still turns it on there
+        // draws nothing with it - a black picture (#8, #357); LARECOMP_VK_DYN_VERTEX=1 still turns it on there.
+        // AMD Windows drivers also drop draws with fixed vertex input while dynamic vertex input is active, so default
+        // it off on AMD Windows too unless explicitly forced with LARECOMP_VK_DYN_VERTEX=1.
         bool intel_legacy = false;
+        bool amd_windows = false;
 #ifdef _WIN32
         intel_legacy = g_vk.props.vendorID == 0x8086 && g_vk.props.apiVersion <= VK_MAKE_API_VERSION(0, 1, 3, 215);
+        amd_windows = g_vk.props.vendorID == 0x1002;
 #endif
-        if (intel_legacy && !(e && *e)) off = true;
+        if ((intel_legacy || amd_windows) && !(e && *e)) off = true;
         g_vk.vids = vids_ext && have_vids.vertexInputDynamicState && !off;
         if (g_vk.vids) ext[n_ext++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
         else LOG("[vk] vertex input: in each pipeline (%s)\n",
+                 amd_windows && !(e && *e) ? "AMD Windows driver: disabled by default (LARECOMP_VK_DYN_VERTEX=1 to force)" :
                  intel_legacy && !(e && *e) ? "Intel's older Windows driver: drew nothing with it" :
                  off ? "LARECOMP_VK_DYN_VERTEX=0" :
                  !vids_ext ? "no VK_EXT_vertex_input_dynamic_state" : "vertexInputDynamicState not supported");
@@ -525,6 +530,7 @@ static void create_device(void) {
     b->samplerAnisotropy = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
     b->shaderInt64 = h->shaderInt64;
+    g_vk.shader_int64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
     g_vk.depth_clamp = h->depthClamp;
@@ -538,6 +544,9 @@ static void create_device(void) {
     b->fragmentStoresAndAtomics = h->fragmentStoresAndAtomics;
     b->vertexPipelineStoresAndAtomics = h->vertexPipelineStoresAndAtomics;
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
+    g_vk.storage_write_no_fmt = h->shaderStorageImageWriteWithoutFormat;
+    if (!h->shaderStorageImageWriteWithoutFormat)
+        LOG("[vk] warning: no shaderStorageImageWriteWithoutFormat (compute SUST.P imageStore)\n");
     b->robustBufferAccess = h->robustBufferAccess;  // guest shaders index cbufs freely: keep OOB reads harmless
     g_vk.ssbo_chunks = h->fragmentStoresAndAtomics && h->vertexPipelineStoresAndAtomics && h->robustBufferAccess;
     b->shaderClipDistance = h->shaderClipDistance;
@@ -793,6 +802,8 @@ bool vk_frame_begin(const float clear[4]) {
     slot_seq[slot] = vk_pending_seq();
     VkCommandBuffer cb = vk_cmd();
     image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    // Flush prior queue submissions' writes (e.g. game render targets in VK_IMAGE_LAYOUT_GENERAL) before sampling in vk_present_draw.
+    vk_full_barrier(cb);
     vk_gpu_timer_window_start();  // (the GPU timer: this submission's work starts after that barrier, which waits for the image)
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1475,9 +1486,18 @@ void ui_window_set_title(const char *title) {
 SDL_Window *ui_window(void) { return window; }
 bool ui_window_focused(void) { return atomic_load_explicit(&g_win_focused, memory_order_relaxed); }
 
+void vk_log_diag(void) {
+    LOG("[vk] diag: vendor=0x%04x device=\"%s\" host_import=%d minAlign=%llu bda=%d vids=%d gc_lazy=%d shaderInt64=%d storageImageWriteWithoutFormat=%d\n",
+        (unsigned)g_vk.props.vendorID, g_vk.props.deviceName,
+        g_vk.host_import ? 1 : 0, (unsigned long long)g_vk.host_import_align,
+        g_vk.bda ? 1 : 0, g_vk.vids ? 1 : 0, g_vk.gc_lazy ? 1 : 0,
+        g_vk.shader_int64 ? 1 : 0, g_vk.storage_write_no_fmt ? 1 : 0);
+}
+
 void backend_init(void) {
     while (!atomic_load(&ui_ready)) SDL_Delay(1);
     LOG("[vk] %s, swapchain %ux%u\n", g_vk.props.deviceName, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    vk_log_diag();
 }
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
