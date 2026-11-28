@@ -8,7 +8,7 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 ## 1. Overview, Public Beta Status & Legal Notice
 
-- **Release Stage:** **`v0.1.0-beta.3` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+- **Release Stage:** **`v0.1.0-beta.4` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
 - **Supported Game Version:** **v1.0.1 only**
   - Title ID: `0100A3900C3E2000`
   - `exefs/main` Build ID: `E74395F066FD8CCB51EC17B39B3DA2C8CF520089` (short prefix: `E74395F066FD8CCB`)
@@ -27,8 +27,8 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 - **CPU:** x86-64 with **AVX2** support (`-march=x86-64-v3`, verified at startup)
 - **GPU:** Vulkan **1.3** capable graphics card and up-to-date driver (`vulkan-1.dll`)
 
-### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.3-windows.zip`)
-1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.3-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
+### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.4-windows.zip`)
+1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.4-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
 2. **Launch** `OrigamiKingRecomp.exe` directly *(no MSYS2, Python, Clang, or external compiler required — frozen `lasgen/` and slimmed `zig/` are bundled; also compatible with RecompLauncher via [`recomplauncher.json`](recomplauncher.json))*.
 3. **Select your game folder** containing the pre-extracted `exefs/` and `romfs/` subdirectories.
 4. **Wait for one-time local static recompilation** to generate and compile `lasgame_E74395F066FD8CCB.dll` on your machine.
@@ -148,7 +148,7 @@ bash tools/test_translate_ops.sh
 bash tools/test_spirv_val.sh
 ```
 
-Standalone host C unit tests (`tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`, `tools/test_m3a_interval.c`, `tools/test_fiber.c`, `tools/test_movie_extractor.c`) can also be compiled and run with `clang` in UCRT64 against their corresponding `runtime/` modules.
+Standalone host C unit tests (`tools/test_am_applet.c`, `tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`, `tools/test_m3a_interval.c`, `tools/test_fiber.c`, `tools/test_movie_extractor.c`) can also be compiled and run with `clang` in UCRT64 against their corresponding `runtime/` modules.
 
 ---
 
@@ -157,6 +157,7 @@ Standalone host C unit tests (`tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`
 ### Playtest Coverage & Known Issues
 - **Verified Scope:** Prologue, Toad Town, Peach's Castle, early dungeons/overworld areas, Hammer acquisition, 1,000-Fold Arms, early combat encounters, `.webm` cutscenes, sleep/audio device disconnect recovery, and live `30/60 FPS` switching have been verified. **Full mid-to-late-game playthrough coverage depends on Public Beta community testing.**
 - **1 Remaining Shader Opcode:** Rare post-effect instruction **`0xdf02`** (`posteft.bfsha.zst`, `1` out of `10,818` shaders) is not yet implemented and will be skipped if triggered in an unseen late scene.
+- **Minus (`-` / `Backspace`) Adventure Guide (`v0.1.0-beta.4+`):** On Switch, `-` opens the OS `OfflineWeb` HTML manual applet; the runtime returns a valid closed `OfflineHtmlPageReturnValue` (`0x1010` bytes) so pressing `-` safely returns to gameplay without crashing (note: the Switch HTML manual viewer itself is not rendered).
 - **Brief Async First-Encounter Pop-in:** Under default `Async` compilation, brand-new full-screen effects or unseen models may pop in or flash briefly for 1–2 frames on first sight; switch to **`Sync`** in `F1 -> Display` if you prefer complete first frames.
 
 ### Troubleshooting Quick Checks

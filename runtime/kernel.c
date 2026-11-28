@@ -69,6 +69,13 @@ static void handle_close(uint32_t h) {
     o->refs--;
 }
 
+void kernel_close_handle(uint32_t h) {
+    if (!h) return;
+    pthread_mutex_lock(&g_klock);
+    handle_close(h);
+    pthread_mutex_unlock(&g_klock);
+}
+
 // Threads blocked in WaitSynchronization; object signals wake only these (caller holds g_klock).
 static KThread *g_syncwaiters;
 

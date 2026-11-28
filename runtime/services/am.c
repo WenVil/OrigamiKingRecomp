@@ -1,4 +1,5 @@
 // Applet manager (appletOE), apm, and lm.
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,26 +104,41 @@ static void generic_ok(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 // ------------------------------------------------------------------ IStorage / IStorageAccessor
-typedef struct { uint8_t *data; uint64_t size; } AmStorage;
+typedef struct {
+    uint8_t *data;
+    uint64_t size;
+    _Atomic int refs;
+} AmStorage;
+
+static void am_storage_close(Service *s) {
+    AmStorage *st = s->state;
+    if (st && atomic_fetch_sub_explicit(&st->refs, 1, memory_order_acq_rel) == 1) {
+        free(st->data);
+        free(st);
+    }
+}
 
 static void storage_accessor(Service *s, IpcReq *req, IpcResp *resp) {
     AmStorage *st = s->state;
+    if (!st) return;
     switch (req->cmd) {
     case 0: OUT(int64_t, 0) = (int64_t)st->size; resp_size(resp, 8); break;  // GetSize
     case 10: {  // Write(offset, A)
         int64_t off = IN(int64_t, 0);
         IpcBuf *a = in_buf(req, 0);
+        if (!a || !a->addr || off < 0 || (uint64_t)off >= st->size) break;
         uint64_t n = a->size;
-        if ((uint64_t)off + n > st->size) n = st->size - (uint64_t)off;
-        memcpy(st->data + off, (void *)(uintptr_t)a->addr, n);
+        if (n > st->size - (uint64_t)off) n = st->size - (uint64_t)off;
+        memcpy(st->data + (uint64_t)off, (const void *)(uintptr_t)a->addr, n);
         break;
     }
     case 11: {  // Read(offset, B)
         int64_t off = IN(int64_t, 0);
         IpcBuf *b = out_buf(req, 0);
+        if (!b || !b->addr || off < 0 || (uint64_t)off >= st->size) break;
         uint64_t n = b->size;
-        if ((uint64_t)off + n > st->size) n = st->size - (uint64_t)off;
-        memcpy((void *)(uintptr_t)b->addr, st->data + off, n);
+        if (n > st->size - (uint64_t)off) n = st->size - (uint64_t)off;
+        memcpy((void *)(uintptr_t)b->addr, st->data + (uint64_t)off, n);
         break;
     }
     default: LOG("[am] IStorageAccessor cmd %u (ok)\n", req->cmd);
@@ -130,16 +146,26 @@ static void storage_accessor(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static void am_storage(Service *s, IpcReq *req, IpcResp *resp) {
-    if (req->cmd == 0) ipc_return_object(resp, service_new("IStorageAccessor", storage_accessor, s->state));
-    else LOG("[am] IStorage cmd %u (ok)\n", req->cmd);
+    if (req->cmd == 0) {
+        AmStorage *st = s->state;
+        atomic_fetch_add_explicit(&st->refs, 1, memory_order_relaxed);
+        Service *acc = service_new("IStorageAccessor", storage_accessor, st);
+        acc->on_close = am_storage_close;
+        ipc_return_object(resp, acc);
+    } else {
+        LOG("[am] IStorage cmd %u (ok)\n", req->cmd);
+    }
 }
 
 static Service *new_am_storage(const void *data, uint64_t size) {
     AmStorage *st = calloc(1, sizeof *st);
-    st->data = calloc(1, size);
+    st->data = calloc(1, size ? size : 1);
     st->size = size;
-    if (data) memcpy(st->data, data, size);
-    return service_new("IStorage", am_storage, st);
+    atomic_init(&st->refs, 1);
+    if (data && size) memcpy(st->data, data, size);
+    Service *svc = service_new("IStorage", am_storage, st);
+    svc->on_close = am_storage_close;
+    return svc;
 }
 
 extern const uint8_t g_user_id[16];
@@ -173,6 +199,11 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
         resp_size(resp, 8);
         break;
     }
+    case 22: {  // SetTerminateResult
+        uint32_t res = IN(uint32_t, 0);
+        LOG("[am] IApplicationFunctions::SetTerminateResult(0x%08x)\n", res);
+        break;
+    }
     case 23: memcpy(resp->data, "1.0.0", 6); resp_size(resp, 0x10); break;
     case 40: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;  // NotifyRunning
     case 130: case 140: resp->copy_handles[resp->ncopy++] = new_event(); break;
@@ -185,18 +216,49 @@ typedef struct {
     uint32_t applet_id, mode;
     uint32_t state_evt_w, state_evt_r;
     KEvent *state_evt;
+    bool state_evt_r_copied;
     bool completed;
     bool popped_out;
 } LibraryAppletAcc;
 
+// Build the closed-state return storage expected by Horizon SDK library applet wrappers (PopOutData).
+static Service *applet_default_out_storage(uint32_t applet_id) {
+    if (applet_id == 0x10) {  // PlayerSelect (Psel): Result(4)+pad(4)+Uid(16)
+        uint8_t psel[0x18] = {0};
+        memcpy(psel + 8, g_user_id, 16);
+        LOG("[am] ILibraryAppletAccessor(Psel) PopOutData -> Uid\n");
+        return new_am_storage(psel, sizeof psel);
+    }
+    static const struct { uint32_t id; const char *name; uint64_t size; } zero_outs[] = {
+        {0x0c, "Controller", 0x0c},     // ControllerSupportResultInfo
+        {0x13, "Web", 0x2000},          // WebPageReturnValue
+        {0x17, "OfflineWeb", 0x1010},   // OfflineHtmlPageReturnValue (exit_reason=0 ExitButton)
+    };
+    for (unsigned i = 0; i < sizeof zero_outs / sizeof *zero_outs; i++) {
+        if (zero_outs[i].id == applet_id) {
+            LOG("[am] ILibraryAppletAccessor(%s) PopOutData -> %llu bytes\n",
+                zero_outs[i].name, (unsigned long long)zero_outs[i].size);
+            return new_am_storage(NULL, zero_outs[i].size);
+        }
+    }
+    return NULL;
+}
+
 static void library_applet_accessor_close(Service *s) {
-    free(s->state);
+    LibraryAppletAcc *acc = s->state;
+    if (acc) {
+        // Release host-side handles so repeated applet invocations never exhaust the kernel handle table.
+        if (acc->state_evt_w) kernel_close_handle(acc->state_evt_w);
+        if (!acc->state_evt_r_copied && acc->state_evt_r) kernel_close_handle(acc->state_evt_r);
+        free(acc);
+    }
 }
 
 static void library_applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
     LibraryAppletAcc *acc = s->state;
     switch (req->cmd) {
     case 0:  // GetAppletStateChangedEvent
+        acc->state_evt_r_copied = true;
         resp->copy_handles[resp->ncopy++] = acc->state_evt_r;
         break;
     case 1:  // IsCompleted
@@ -221,23 +283,23 @@ static void library_applet_accessor(Service *s, IpcReq *req, IpcResp *resp) {
     case 102: // PushInteractiveInData
         break;
     case 101: // PopOutData -> IStorage
-        if (!acc->popped_out && acc->applet_id == 0x10) {  // PlayerSelect (Psel): Result(4)+pad(4)+Uid(16)
+        if (!acc->popped_out) {
+            Service *out = applet_default_out_storage(acc->applet_id);
             acc->popped_out = true;
-            uint8_t psel[0x18] = {0};
-            memcpy(psel + 8, g_user_id, 16);
-            LOG("[am] ILibraryAppletAccessor(Psel) PopOutData -> Uid\n");
-            ipc_return_object(resp, new_am_storage(psel, sizeof psel));
-        } else {
-            if (!acc->popped_out)
-                LOG("[am] ILibraryAppletAccessor(id=0x%x) PopOutData -> AM_NO_DATA\n", acc->applet_id);
-            resp->result = AM_NO_DATA;
+            if (out) {
+                ipc_return_object(resp, out);
+                break;
+            }
+            LOG("[am] ILibraryAppletAccessor(id=0x%x) PopOutData -> AM_NO_DATA\n", acc->applet_id);
         }
+        resp->result = AM_NO_DATA;
         break;
     case 103: // PopInteractiveOutData
         resp->result = AM_NO_DATA;
         break;
     case 105: // GetPopOutDataEvent
     case 106: // GetPopInteractiveOutDataEvent
+        acc->state_evt_r_copied = true;
         resp->copy_handles[resp->ncopy++] = acc->state_evt_r;
         break;
     case 110: // NeedsToExitProcess

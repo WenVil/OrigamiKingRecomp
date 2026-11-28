@@ -8,7 +8,7 @@
 
 ## 1. 项目简介、公测定位与版权声明
 
-- **当前版本阶段：** **`v0.1.0-beta.3`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+- **当前版本阶段：** **`v0.1.0-beta.4`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
 - **唯一支持的游戏版本：** **`v1.0.1`**
   - Title ID：`0100A3900C3E2000`
   - `exefs/main` Build ID：`E74395F066FD8CCB51EC17B39B3DA2C8CF520089`（短前缀：`E74395F066FD8CCB`）
@@ -27,8 +27,8 @@
 - **处理器：** 支持 **AVX2** 指令集的 x86-64 CPU（`-march=x86-64-v3`，启动时自动检测）
 - **显卡：** 支持 **Vulkan 1.3** 的显卡及最新官方驱动（系统 `vulkan-1.dll`）
 
-### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.3-windows.zip`）
-1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.3-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
+### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.4-windows.zip`）
+1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.4-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
 2. **启动程序**：双击 `OrigamiKingRecomp.exe` *(**无需安装 MSYS2、Python 或任何外部编译器** —— 发行包已内置独立 `lasgen` 代码生成器与精简预构建 `Zig 0.17.0` 工具链；亦内置 [`recomplauncher.json`](recomplauncher.json) 支持 RecompLauncher 一键接入)*。
 3. **选择游戏目录**：点击浏览并选择已解包好的文件夹（需直接包含 `exefs/` 与 `romfs/` 子目录）。
 4. **等待一次性本机重编译**：首次启动将全自动把你自备的 Switch 机器码重编译为原生 `lasgame_E74395F066FD8CCB.dll`。
@@ -148,7 +148,7 @@ bash tools/test_translate_ops.sh
 bash tools/test_spirv_val.sh
 ```
 
-其余 C 宿主边界单测（`tools/test_m4b_60fps.c`、`tools/test_m4a_scale.c`、`tools/test_m3a_interval.c`、`tools/test_fiber.c`、`tools/test_movie_extractor.c`）亦可在 UCRT64 环境下使用 `clang` 搭配对应 `runtime/` 源码直接编译运行。
+其余 C 宿主边界单测（`tools/test_am_applet.c`、`tools/test_m4b_60fps.c`、`tools/test_m4a_scale.c`、`tools/test_m3a_interval.c`、`tools/test_fiber.c`、`tools/test_movie_extractor.c`）亦可在 UCRT64 环境下使用 `clang` 搭配对应 `runtime/` 源码直接编译运行。
 
 ---
 
@@ -157,6 +157,7 @@ bash tools/test_spirv_val.sh
 ### 公测版覆盖度与已知局限
 - **当前实机覆盖进度**：序章、奇诺比奥镇、桃花公主城堡、地牢探索、捡锤子、神祇之手、早期普通战/机制、`.webm` 视频过场、挂机/音频断连自动恢复及 `30/60 FPS` 实时热切换均已完成实机测试；**中后期至通关全流程覆盖依赖公测玩家社区反馈**。
 - **仅剩 1 条未译着色器指令**：`posteft.bfsha.zst` 中的冷门后处理指令 **`0xdf02`**（全作 `10,818` 个着色器中的最后 `1` 例）暂未翻译，若在后期未测场景命中将被跳过。
+- **减号键（`-` / `Backspace`）电子说明书行为（`v0.1.0-beta.4+`）**：Switch 原版按下 `-` 会呼出系统内建 `OfflineWeb` 网页浏览器展示 HTML 攻略手册；当前运行时通过返回标准 `OfflineHtmlPageReturnValue`（`0x1010` 字节）安全完成闭环并返回游戏，不会触发闪退（系统 HTML 攻略网页界面本身暂不渲染）。
 - **异步编译首见特效可能短暂缺帧**：默认 `Async` 异步模式下，首次遇到全新的全屏特效或角色材质时可能短暂闪白或延迟 1–2 帧显现；切回 `F1` 中的 **`Sync` 同步编译**即可消除。
 
 ### 常见问题排查与 Issue 反馈清单
