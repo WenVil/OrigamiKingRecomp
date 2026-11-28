@@ -8,7 +8,7 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 ## 1. Overview, Public Beta Status & Legal Notice
 
-- **Release Stage:** **`v0.1.0-beta.2` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+- **Release Stage:** **`v0.1.0-beta.3` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
 - **Supported Game Version:** **v1.0.1 only**
   - Title ID: `0100A3900C3E2000`
   - `exefs/main` Build ID: `E74395F066FD8CCB51EC17B39B3DA2C8CF520089` (short prefix: `E74395F066FD8CCB`)
@@ -27,12 +27,12 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 - **CPU:** x86-64 with **AVX2** support (`-march=x86-64-v3`, verified at startup)
 - **GPU:** Vulkan **1.3** capable graphics card and up-to-date driver (`vulkan-1.dll`)
 
-### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.2-windows.zip`)
-1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.2-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
+### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.3-windows.zip`)
+1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.3-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
 2. **Launch** `OrigamiKingRecomp.exe` directly *(no MSYS2, Python, Clang, or external compiler required — frozen `lasgen/` and slimmed `zig/` are bundled; also compatible with RecompLauncher via [`recomplauncher.json`](recomplauncher.json))*.
 3. **Select your game folder** containing the pre-extracted `exefs/` and `romfs/` subdirectories.
 4. **Wait for one-time local static recompilation** to generate and compile `lasgame_E74395F066FD8CCB.dll` on your machine.
-5. **Start Playing**, and press **`F1`** anytime to customize video, audio, and control settings.
+5. **First-Launch Shader Cache Compilation & Play:** On a cold shader cache, an animated **Shader Cache Compilation** progress screen precompiles all **748 shipped graphics/compute variants + all 449 unique Compute shaders** (typically **~30–120 seconds**, one-time only, depending on CPU/GPU) and saves `cache/vk_pipelines.bin` before gameplay and audio start (preventing black-screen audio playback and mid-game compute stutters); subsequent launches hit the disk cache and enter the game rapidly. Press **`F1`** anytime to customize video, audio, and control settings.
 
 ### GPU Tier & Visual Settings Recommendations (`F1 -> Display`)
 
@@ -82,7 +82,7 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 | Mode | Behavior | Recommended Use |
 |---|---|---|
-| **`Async` *(Default · Recommended)*** | Unseen graphics pipelines compile in the background without blocking rendering *(all Compute shaders are precompiled on boot)* | Smooth frame pacing with no micro-stutters; brand-new unseen objects or VFX may appear **1–3 frames later** on first encounter |
+| **`Async` *(Default · Recommended)*** | Startup precompilation finishes and caches all 748 shipped variants + all 449 unique Compute shaders before launch; newly discovered mid-game graphics variants compile on high-priority worker threads without blocking rendering | Smooth frame pacing with no compute hitches or micro-stutters; brand-new unseen graphics variants may appear **1–3 frames later** on first encounter |
 | **`Sync`** | Rendering waits for unseen graphics pipelines to finish compiling before submitting draws | Zero 1–3 frame pop-in or missing-effect flash, at the cost of brief hitches when encountering unseen shaders for the first time |
 
 ---
@@ -105,7 +105,7 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 |---|---|
 | **Static Recompilation Pipeline** | `lasgen` (frozen PyInstaller wrapper over `tools/gen.py`, Capstone + Unicorn + lz4) lifts Switch AArch64 `ExeFS` (`main`, `sdk`, `subsdk0`) to portable C, compiled locally by bundled **`Zig 0.17.0` (`zig cc` + `lld-link`)** into `lasgame_E74395F066FD8CCB.dll`. [`runtime/loader.c`](runtime/loader.c) replaces linear symbol scans with an `O(1)` FNV-1a hash map (`sym_map_build()`), reducing startup relocation time from >20s to **`~0.14s`**. |
 | **Vulkan 1.3 & 64-bit VAMM Memory** | Maps 64-bit sparse Switch GPU virtual memory via 16 MiB Buffer Device Address (`BDA`) chunks over `ALIAS_BASE`; enables Windows `GetWriteWatch` dirty-page tracking on `ALIAS_BASE` for persistent vertex caching (`vcache`); enforces budget-aware **`64 MiB`** transient ring reclamation (`ring_reclaim()`); disables unprotected VAMM `vk_gpu_overlap` to prevent 1-frame CPU/GPU races causing flickering and castle shadow glitches. |
-| **Maxwell Shader Translator & Pre-warming** | Full offline game sweep covers **`10,817 / 10,818`** unique Maxwell shaders (including compute `SUST.P` resolution scaling, `U32 ATOMS`, and `TMML` / `0xdf58`; only 1 rare instruction `0xdf02` in `posteft.bfsha.zst` remains untranslated). Statically linked **`libzstd` (`1.5.7`)** scans `.bfsha.zst` / `.ptcl.zst` archives at boot to precompile all **449 unique Compute shaders**, paired with **677 pre-verified shader variants** shipped in [`runtime/nvn/shader_variants.txt`](runtime/nvn/shader_variants.txt) and local `cache/shader_seen.txt`. |
+| **Maxwell Shader Translator & Pre-warming** | Full offline game sweep covers **`10,817 / 10,818`** unique Maxwell shaders (including compute `SUST.P` resolution scaling, `U32 ATOMS`, and `TMML` / `0xdf58`; only 1 rare instruction `0xdf02` in `posteft.bfsha.zst` remains untranslated). Statically linked **`libzstd` (`1.5.7`)** indexes `.bfsha.zst` / `.ptcl.zst` archives at boot to precompile all **748 pre-verified shader variants** shipped in [`runtime/nvn/shader_variants.txt`](runtime/nvn/shader_variants.txt) (including opening/movie/UI `DepthClamp` pipelines), local `cache/shader_seen.txt`, and **all 449 unique Compute shaders** inside a blocking animated progress screen (~30–120s on first launch; fast disk-cache reload afterward) until `cache/vk_pipelines.bin` is saved, plus high-priority runtime worker lanes for mid-game graphics variants. |
 | **System Services HLE** | Native Win32/POSIX `nn::os::Fiber` coroutine switching ([`runtime/hle/fiber.c`](runtime/hle/fiber.c)), LGPL FFmpeg in-memory `movie::Extractor` for VP9/Vorbis `.webm` video playback ([`runtime/hle/movie.c`](runtime/hle/movie.c)), bounded audio drain with sleep/device-disconnect auto-reconnect (`audio_wait_drain_bounded()` in [`runtime/services/audio.c`](runtime/services/audio.c)), fine render presets (`output_scale.c`), and 5-language HiDPI ImGui UI. |
 
 ---

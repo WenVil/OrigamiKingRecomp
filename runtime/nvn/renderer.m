@@ -4275,6 +4275,9 @@ bool renderer_prepare_begin(void) {
 }
 
 int renderer_prepare_pending(void) { return g_prep_pending; }
+int renderer_prepare_done(void) { return 0; }
+uint64_t renderer_prepare_cold_misses(void) { return 0; }
+bool renderer_pipeline_cache_warm(void) { return true; }
 void renderer_prepare_end(void) {  // (the binary archive: saved now, off this thread - a PLAY waiting on the
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ archive_save(false); });  // preparation doesn't wait for it)
     LOG("[metal] shader archive: %d pipelines loaded from it, %d added; ready after %.0f ms; library compiles %.0f ms, "

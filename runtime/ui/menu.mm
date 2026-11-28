@@ -33,6 +33,7 @@ extern "C" void vk_overlay_end(void *window_cmd, void *cmd);
 
 extern "C" {
 #include "../hle.h"
+#include "../nvn/shader_prep.h"
 #include "../settings.h"
 #include "menu.h"
 void input_reset(void);
@@ -1562,7 +1563,8 @@ extern "C" void menu_render_loading(void *cmd, uint32_t target_w, uint32_t targe
     const double tw = target_w, th = target_h;
     float scale = (float)(th / 1080.0);
     if (scale < 0.45f) scale = 0.45f;
-    if (!g_inited) init(scale);
+    // menu_prepare_frame() initializes ImGui/Vulkan outside vk_frame_begin..end; skip if not ready yet.
+    if (!g_inited) return;
     ImGui::SetCurrentContext(g_ctx);
     ensure_fonts(scale, false);
     ImGuiIO &io = ImGui::GetIO();
@@ -1579,7 +1581,14 @@ extern "C" void menu_render_loading(void *cmd, uint32_t target_w, uint32_t targe
 
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    ui_draw_loading_visual(now - t0, stage, nullptr, scale, g_menu_font_big, g_menu_font);
+    ShaderPrepUiState sp = {};
+    shader_prep_ui_state(&sp);
+    if (stage == 5 || sp.show_ui) {
+        shader_prep_ui_note_frame();
+        ui_draw_shader_prep_visual(now - t0, sp.done, sp.total, sp.indexing, sp.saving, scale, g_menu_font_big, g_menu_font);
+    } else {
+        ui_draw_loading_visual(now - t0, stage, nullptr, scale, g_menu_font_big, g_menu_font);
+    }
     ImGui::Render();
 
     void *oc = vk_overlay_begin(cmd);

@@ -23,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { SR_FLIP_Y = 1, SR_DEPTH_MINUS_ONE = 2, SR_FLIP_X = 4 };
+enum { SR_FLIP_Y = 1, SR_DEPTH_MINUS_ONE = 2, SR_FLIP_X = 4, SR_DEPTH_CLAMP = 8 };
 
 typedef struct {
     char kind;               // 'G' graphics pipeline, 'C' compute program
@@ -107,7 +107,24 @@ typedef struct {
 bool renderer_prepare_begin(void);
 bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vs, const ShaderBlob *fs);
 int renderer_prepare_pending(void);
+int renderer_prepare_done(void);
+uint64_t renderer_prepare_cold_misses(void);
+bool renderer_pipeline_cache_warm(void);
 void renderer_prepare_end(void);  // all builds done (e.g. keep the pipeline cache)
+
+typedef struct {
+    bool active;
+    bool show_ui;
+    bool indexing;
+    bool saving;
+    int done;
+    int total;
+} ShaderPrepUiState;
+void shader_prep_ui_state(ShaderPrepUiState *out);
+void shader_prep_ui_note_frame(void);
+bool shader_prep_ui_active(void);
+bool shader_prep_is_active(void);
+void shader_prep_request_cancel(void);
 
 // Prepares every record of the shipped list (LARECOMP_SHADER_LIST=<file>: that list instead) from the game files in
 // romfs (the extracted romfs folder), then the player's own list (shader_seen_*). progress(done, total) is called now

@@ -8,7 +8,7 @@
 
 ## 1. 项目简介、公测定位与版权声明
 
-- **当前版本阶段：** **`v0.1.0-beta.2`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+- **当前版本阶段：** **`v0.1.0-beta.3`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
 - **唯一支持的游戏版本：** **`v1.0.1`**
   - Title ID：`0100A3900C3E2000`
   - `exefs/main` Build ID：`E74395F066FD8CCB51EC17B39B3DA2C8CF520089`（短前缀：`E74395F066FD8CCB`）
@@ -27,12 +27,12 @@
 - **处理器：** 支持 **AVX2** 指令集的 x86-64 CPU（`-march=x86-64-v3`，启动时自动检测）
 - **显卡：** 支持 **Vulkan 1.3** 的显卡及最新官方驱动（系统 `vulkan-1.dll`）
 
-### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.2-windows.zip`）
-1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.2-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
+### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.3-windows.zip`）
+1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.3-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
 2. **启动程序**：双击 `OrigamiKingRecomp.exe` *(**无需安装 MSYS2、Python 或任何外部编译器** —— 发行包已内置独立 `lasgen` 代码生成器与精简预构建 `Zig 0.17.0` 工具链；亦内置 [`recomplauncher.json`](recomplauncher.json) 支持 RecompLauncher 一键接入)*。
 3. **选择游戏目录**：点击浏览并选择已解包好的文件夹（需直接包含 `exefs/` 与 `romfs/` 子目录）。
 4. **等待一次性本机重编译**：首次启动将全自动把你自备的 Switch 机器码重编译为原生 `lasgame_E74395F066FD8CCB.dll`。
-5. **进入游玩**：编译完成后即可开始游戏；游戏内随时按 **`F1`** 打开设置面板调整分辨率、帧率与键位。
+5. **首次启动着色器编译与进入游玩**：空缓存首次进游戏前，会先展示带动画的**着色器缓存编译进度界面**，一次性预编译全部 **748 条已验证变体 + 全游戏 449 个独立 Compute 着色器**（视 CPU/GPU 约 **30–120 秒**，仅首次需要）并保存 `cache/vk_pipelines.bin`，完成后再启动游戏与音频（彻底杜绝黑屏有声与局内 Compute 卡顿）；后续启动命中磁盘缓存将快速进入游戏。游戏内随时按 **`F1`** 调整分辨率、帧率与键位。
 
 ### 显卡显存分档推荐配置（`F1 -> 画面与显示`）
 
@@ -82,7 +82,7 @@
 
 | 模式 | 工作机制 | 适用场景 |
 |---|---|---|
-| **`Async` 异步编译 *（默认 · 推荐）*** | 开机已后台预编译全部 449 个独立 Compute 着色器；遇到未见过的图形管线时在后台线程编译，不阻塞主渲染线程 | 全程丝滑不掉帧卡顿；仅在首次遇到全新物体/特效的 **前 1–3 帧**可能轻微延迟显现 |
+| **`Async` 异步编译 *（默认 · 推荐）*** | 开机预编译界面会先编完并缓存全部 748 条随仓变体与全部 449 个独立 Compute 着色器；后续遇到新关卡首次出现的图形变体时在高优先级后台线程编译，不阻塞主渲染线程 | 全程丝滑且彻底消除 Compute 编译卡顿；仅在首次遇到全新图形变体的 **前 1–3 帧**可能轻微延迟显现 |
 | **`Sync` 同步编译** | 录制队列严格等待当前未缓存图形管线编译完毕后再提交绘制 | 彻底杜绝新特效延迟显现或首见缺失，代价是在首次踏入新场景时出现短暂卡顿 |
 
 ---
@@ -105,7 +105,7 @@
 |---|---|
 | **静态重编译管线** | 独立生成器 `lasgen`（基于 `tools/gen.py`、Capstone + Unicorn + lz4）将 Switch AArch64 `ExeFS`（`main` / `sdk` / `subsdk0`）静态转译为 C 代码，再由随包内置的 **`Zig 0.17.0`（`zig cc` + `lld-link`）** 本机编译链接为原生 `lasgame_E74395F066FD8CCB.dll`；[`runtime/loader.c`](runtime/loader.c) 引入 `O(1)` FNV-1a 符号哈希表 `sym_map_build()`，将全镜像重定位耗时压缩至约 **`0.14s`**。 |
 | **Vulkan 1.3 渲染与 64 位 VAMM 显存** | 支持基于 16 MiB Buffer Device Address（`BDA`）分块的 64 位稀疏 GPU 虚拟内存架构；为 `ALIAS_BASE` 区间接入 Windows `GetWriteWatch` 脏页追踪与持久顶点缓存（`vcache`）；实现预算感知的 **`64 MiB`** 瞬态环空闲 Chunk 主动回收（`ring_reclaim()`）；并在无快照保护的 VAMM 模式下自动关闭 `vk_gpu_overlap`，彻底根除 1 帧写覆盖竞态引发的画面闪烁与城堡阴影错乱。 |
-| **Maxwell 着色器翻译与预编译体系** | 全作静态扫描覆盖 **`10,817 / 10,818`** 去重着色器（含 Compute `SUST.P` 分辨率缩放、`U32 ATOMS`、`TMML` / `0xdf58` 等关键指令，全作仅 `posteft.bfsha.zst` 中 1 条罕见指令 `0xdf02` 未实现）；静态链接 **`libzstd`（`1.5.7`）** 直接扫描 `.bfsha.zst` / `.ptcl.zst`，开机后台自动预编译全部 **449 个独立 Compute 着色器** 并联合加载随仓附带的 **677 条已验证管线变体**（[`runtime/nvn/shader_variants.txt`](runtime/nvn/shader_variants.txt)）与本地 `cache/shader_seen.txt`。 |
+| **Maxwell 着色器翻译与预编译体系** | 全作静态扫描覆盖 **`10,817 / 10,818`** 去重着色器（含 Compute `SUST.P` 分辨率缩放、`U32 ATOMS`、`TMML` / `0xdf58` 等关键指令，全作仅 `posteft.bfsha.zst` 中 1 条罕见指令 `0xdf02` 未实现）；静态链接 **`libzstd`（`1.5.7`）** 直接索引 `.bfsha.zst` / `.ptcl.zst`，开机在阻塞式动画进度界面内一次性预编译随仓 **748 条已验证管线变体**（含片头/视频/UI `DepthClamp` 管线，见 [`runtime/nvn/shader_variants.txt`](runtime/nvn/shader_variants.txt)）、本地 `cache/shader_seen.txt` 及**全游戏 449 个独立 Compute 着色器**（首次约 30–120 秒，落盘 `cache/vk_pipelines.bin` 后下次启动命中缓存大幅提速），并为运行期新遇图形变体提供高优先级编译队列。 |
 | **关键系统服务 HLE** | 原生 Win32/POSIX `nn::os::Fiber` 纤程切换（[`runtime/hle/fiber.c`](runtime/hle/fiber.c)）；基于纯 LGPL FFmpeg 的内存流式 `movie::Extractor` 视频解码（[`runtime/hle/movie.c`](runtime/hle/movie.c)）；带 `audio_wait_drain_bounded()` 有界等待与断流自动重连的音频服务（[`runtime/services/audio.c`](runtime/services/audio.c)，彻底修复挂机息屏/音频终端休眠卡死）；多档位内部分辨率（`output_scale.c`）与五语 HiDPI ImGui 界面。 |
 
 ---

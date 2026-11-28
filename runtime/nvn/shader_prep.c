@@ -291,17 +291,50 @@ static size_t idx_cs_n, idx_cs_cap;
 typedef struct { char *path; uint8_t *mem; size_t mem_sz; bool is_zst; } IdxSrc;  // a game file, or (main NSO) memory
 static IdxSrc *idx_files;
 static int idx_nfiles, idx_zst_files;
+static _Atomic bool g_prep_active, g_prep_show_ui, g_prep_indexing, g_prep_saving;
+static _Atomic int g_prep_done, g_prep_total;
+static _Atomic uint32_t g_prep_ui_frames;
+static volatile int g_prep_cancel;
 
 static void idx_cs_add(uint64_t h, uint32_t l0, uint32_t l1, uint32_t l2) {
     if (!h) return;
+    if (!l0) l0 = 1;
+    if (!l1) l1 = 1;
+    if (!l2) l2 = 1;
     for (size_t i = 0; i < idx_cs_n; i++)
         if (idx_cs[i].hash == h && idx_cs[i].local[0] == l0 && idx_cs[i].local[1] == l1 && idx_cs[i].local[2] == l2)
             return;
     if (idx_cs_n == idx_cs_cap) {
-        idx_cs_cap = idx_cs_cap ? idx_cs_cap * 2 : 128;
-        idx_cs = realloc(idx_cs, idx_cs_cap * sizeof *idx_cs);
+        size_t cap = idx_cs_cap ? idx_cs_cap * 2 : 512;
+        IdxCs *t = realloc(idx_cs, cap * sizeof *t);
+        if (!t) return;
+        idx_cs = t;
+        idx_cs_cap = cap;
     }
     idx_cs[idx_cs_n++] = (IdxCs){h, {l0, l1, l2}};
+}
+
+void shader_prep_ui_state(ShaderPrepUiState *out) {
+    if (!out) return;
+    out->active = atomic_load_explicit(&g_prep_active, memory_order_acquire);
+    out->show_ui = atomic_load_explicit(&g_prep_show_ui, memory_order_acquire);
+    out->indexing = atomic_load_explicit(&g_prep_indexing, memory_order_acquire);
+    out->saving = atomic_load_explicit(&g_prep_saving, memory_order_acquire);
+    out->done = atomic_load_explicit(&g_prep_done, memory_order_relaxed);
+    out->total = atomic_load_explicit(&g_prep_total, memory_order_relaxed);
+}
+void shader_prep_ui_note_frame(void) {
+    atomic_fetch_add_explicit(&g_prep_ui_frames, 1, memory_order_relaxed);
+}
+bool shader_prep_ui_active(void) {
+    return atomic_load_explicit(&g_prep_active, memory_order_acquire) &&
+           atomic_load_explicit(&g_prep_show_ui, memory_order_acquire);
+}
+bool shader_prep_is_active(void) {
+    return atomic_load_explicit(&g_prep_active, memory_order_acquire);
+}
+void shader_prep_request_cancel(void) {
+    g_prep_cancel = 1;
 }
 
 static void idx_add(uint64_t h, uint32_t file, uint32_t off, uint32_t size, uint32_t coff, uint32_t csize) {
@@ -524,11 +557,12 @@ static void idx_nso(const char *path) {
 }
 
 static void idx_dir(const char *dir, int depth) {
+    if (g_prep_cancel) return;
     PlatDir *dd = depth < 8 ? plat_opendir(dir) : NULL;
     if (!dd) return;
     char ename[512];
     bool is_d = false;
-    while (plat_readdir(dd, ename, sizeof ename, &is_d, NULL)) {
+    while (!g_prep_cancel && plat_readdir(dd, ename, sizeof ename, &is_d, NULL)) {
         if (ename[0] == '.') continue;
         char p[1024];
         snprintf(p, sizeof p, "%s/%s", dir, ename);
@@ -634,15 +668,7 @@ bool shader_prep_run(const char *romfs, void (*progress)(int done, int total), c
     return ok;
 }
 
-static void *prep_bg_waiter(void *arg) {
-    (void)arg;
-    while (renderer_prepare_pending()) {
-        struct timespec ts = {0, 50000000};
-        nanosleep(&ts, NULL);
-    }
-    renderer_prepare_end();
-    return NULL;
-}
+typedef struct { ShaderRec r; uint8_t own; } PrepRecItem;
 
 static bool prep_run_locked(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel) {
     double t0 = ms_now();
@@ -664,27 +690,42 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     char *seen = shader_seen_read(&seen_game);  // (the player's own list: after the shipped one)
     if (!list) list = strdup("");
     if (!renderer_prepare_begin()) { free(list); free(seen); LOG("[shader] preparation: no GPU device yet\n"); return false; }
+
+    bool warm_cache = renderer_pipeline_cache_warm();
+    bool can_ui = !getenv("LARECOMP_HIDDEN");
+    bool shown_ui = !warm_cache && can_ui;
+    atomic_store_explicit(&g_prep_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prep_total, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prep_ui_frames, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_prep_indexing, true, memory_order_release);
+    atomic_store_explicit(&g_prep_saving, false, memory_order_release);
+    atomic_store_explicit(&g_prep_show_ui, shown_ui, memory_order_release);
+    atomic_store_explicit(&g_prep_active, true, memory_order_release);
+    if (shown_ui)
+        LOG("[shader-prep] cold pipeline cache detected: displaying startup shader compilation UI\n");
+
     if (!idx_n) {
         idx_dir(romfs, 0);
-        char parent[1100], exefs[1100], main_nso[1200];  // (<game files>/exefs/main, next to romfs/)
-        snprintf(parent, sizeof parent, "%s/..", romfs);
-        if (!rt_find_subdir_icase(parent, "exefs", exefs, sizeof exefs))
-            snprintf(exefs, sizeof exefs, "%s/exefs", parent);
-        snprintf(main_nso, sizeof main_nso, "%s/main", exefs);
-        idx_nso(main_nso);
+        if (!(cancel && *cancel)) {
+            char parent[1100], exefs[1100], main_nso[1200];  // (<game files>/exefs/main, next to romfs/)
+            snprintf(parent, sizeof parent, "%s/..", romfs);
+            if (!rt_find_subdir_icase(parent, "exefs", exefs, sizeof exefs))
+                snprintf(exefs, sizeof exefs, "%s/exefs", parent);
+            snprintf(main_nso, sizeof main_nso, "%s/main", exefs);
+            idx_nso(main_nso);
+        }
     }
     double t_idx = ms_now() - t0;
-    int total = (int)idx_cs_n;
-    for (char *p = list; *p; p++) total += *p == '\n';
-    for (char *p = seen; p && *p; p++) total += *p == '\n';
-    if (progress) progress(0, total + 1);
     if (!idx_n && !*list && (!seen || !*seen)) {
         free(list);
         free(seen);
+        atomic_store_explicit(&g_prep_indexing, false, memory_order_release);
+        atomic_store_explicit(&g_prep_show_ui, false, memory_order_release);
+        atomic_store_explicit(&g_prep_active, false, memory_order_release);
         if (progress) progress(1, 1);
         return true;
     }
-    if (idx_n) {  // (only prune stale entries when updating from another known game id; stamp header if missing)
+    if (idx_n && !(cancel && *cancel)) {  // (only prune stale entries when updating from another known game id; stamp header if missing)
         uint64_t game = idx_game_id();
         char *keep = NULL;
         if (seen && seen_game != 0 && seen_game != game) {
@@ -709,83 +750,118 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         shader_seen_prep_done(game, keep);
         free(keep);
     }
-    FILE **files = calloc((size_t)idx_nfiles + 1, sizeof *files);
-    IdxCs *prep_cs_seen = idx_cs_n ? calloc(idx_cs_n, sizeof *prep_cs_seen) : NULL;
-    size_t prep_cs_seen_n = 0;
-    int done = 0, prepared = 0, missing = 0, failed = 0, prepared_seen = 0, prepared_cs = 0;
-    for (int own = 0; own < 2; own++)  // the shipped list, then the player's own
-    for (char *line = own ? seen : list, *next; line && *line && !(cancel && *cancel); line = next) {
-        next = strchr(line, '\n');
-        if (next) *next++ = 0;
-        else next = line + strlen(line);
-        ShaderRec r;
-        if (!shader_rec_parse(line, &r)) continue;
-        if (own && !getenv("LARECOMP_SHADER_LIST") && shader_seen_shipped(line)) continue;  // (prepared already)
-        const IdxEnt *ev = idx_find(r.vs), *ef = r.kind == 'G' ? idx_find(r.fs) : NULL;
-        ShaderBlob bv = {0}, bf = {0};
-        uint8_t *dv = ev ? blob_read(ev, &bv, files) : NULL, *df = ef ? blob_read(ef, &bf, files) : NULL;
-        if (!dv || (r.kind == 'G' && !df)) missing++;
-        else if (renderer_prepare(&r, &bv, &bf)) {
-            *(own ? &prepared_seen : &prepared) += 1;
-            if (r.kind == 'C' && prep_cs_seen && prep_cs_seen_n < idx_cs_n)
-                prep_cs_seen[prep_cs_seen_n++] = (IdxCs){r.vs, {r.local[0], r.local[1], r.local[2]}};
-        } else failed++;
-        free(dv);
-        free(df);
-        if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+
+    // Collect shipped + deduplicated player-seen records + all remaining unique Compute shaders up front
+    // so the startup blocking progress bar covers every graphics variant and every Compute shader in the game.
+    size_t recs_n = 0, recs_cap = 1536;
+    PrepRecItem *recs = malloc(recs_cap * sizeof *recs);
+    bool custom_list = getenv("LARECOMP_SHADER_LIST") != NULL;
+    for (int own = 0; own < 2 && recs; own++) {
+        for (char *line = own ? seen : list, *next; line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (next) *next++ = 0;
+            else next = line + strlen(line);
+            size_t len = strlen(line);
+            while (len && (line[len - 1] == '\r' || line[len - 1] == ' ')) line[--len] = 0;
+            if (!len || (line[0] != 'G' && line[0] != 'C')) continue;
+            if (own && !custom_list && shader_seen_shipped(line)) continue;
+            ShaderRec r;
+            if (!shader_rec_parse(line, &r)) continue;
+            if (recs_n == recs_cap) {
+                recs_cap *= 2;
+                PrepRecItem *nr = realloc(recs, recs_cap * sizeof *recs);
+                if (!nr) break;
+                recs = nr;
+            }
+            recs[recs_n++] = (PrepRecItem){r, (uint8_t)own};
+        }
     }
-    while (!(cancel && *cancel) && renderer_prepare_pending()) {  // finish seen + shipped synchronously (<2s when cached)
-        if (progress) progress(done - renderer_prepare_pending(), total + 1);
-        struct timespec ts = {0, 5000000};
-        nanosleep(&ts, NULL);
-    }
-    // Translate & queue all standalone Compute shaders across .bfsha.zst / .ptcl.zst / NSO (no graphics state dependency).
-    for (size_t i = 0; i < idx_cs_n && !(cancel && *cancel); i++) {
+    size_t list_recs_n = recs_n;
+    for (size_t i = 0; i < idx_cs_n && recs; i++) {
         bool already = false;
-        for (size_t j = 0; j < prep_cs_seen_n; j++) {
-            if (prep_cs_seen[j].hash == idx_cs[i].hash &&
-                prep_cs_seen[j].local[0] == idx_cs[i].local[0] &&
-                prep_cs_seen[j].local[1] == idx_cs[i].local[1] &&
-                prep_cs_seen[j].local[2] == idx_cs[i].local[2]) {
+        for (size_t j = 0; j < list_recs_n; j++) {
+            if (recs[j].r.kind == 'C' && recs[j].r.vs == idx_cs[i].hash &&
+                recs[j].r.local[0] == idx_cs[i].local[0] &&
+                recs[j].r.local[1] == idx_cs[i].local[1] &&
+                recs[j].r.local[2] == idx_cs[i].local[2]) {
                 already = true;
                 break;
             }
         }
-        if (already) {
-            if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
-            continue;
+        if (already) continue;
+        if (recs_n == recs_cap) {
+            recs_cap *= 2;
+            PrepRecItem *nr = realloc(recs, recs_cap * sizeof *recs);
+            if (!nr) break;
+            recs = nr;
         }
-        ShaderRec r = {.kind = 'C', .vs = idx_cs[i].hash,
-                       .local = {idx_cs[i].local[0], idx_cs[i].local[1], idx_cs[i].local[2]}};
-        const IdxEnt *ev = idx_find(r.vs);
-        ShaderBlob bv = {0};
-        uint8_t *dv = ev ? blob_read(ev, &bv, files) : NULL;
-        if (!dv) missing++;
-        else if (renderer_prepare(&r, &bv, NULL)) prepared_cs++;
-        else failed++;
-        free(dv);
-        if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+        ShaderRec cr = {.kind = 'C', .vs = idx_cs[i].hash,
+                        .local = {idx_cs[i].local[0], idx_cs[i].local[1], idx_cs[i].local[2]}};
+        recs[recs_n++] = (PrepRecItem){cr, 2};
     }
-    free(prep_cs_seen);
-    bool full_wait = (progress != NULL) || (getenv("LARECOMP_SHADER_PREP_SYNC") && atoi(getenv("LARECOMP_SHADER_PREP_SYNC")) != 0);
-    double cs_wait_t0 = ms_now();
-    while (!(cancel && *cancel) && renderer_prepare_pending()) {
-        if (!full_wait && (ms_now() - cs_wait_t0) >= 500.0) break;
-        if (progress) progress(done - renderer_prepare_pending(), total + 1);
+
+    int total = (int)recs_n;
+    atomic_store_explicit(&g_prep_total, total, memory_order_relaxed);
+    atomic_store_explicit(&g_prep_indexing, false, memory_order_release);
+    if (progress) progress(0, total > 0 ? total : 1);
+
+    FILE **files = calloc((size_t)idx_nfiles + 1, sizeof *files);
+    int sync_done = 0, prepared = 0, missing = 0, failed = 0, prepared_seen = 0, prepared_cs = 0;
+    for (size_t i = 0; i < recs_n && !(cancel && *cancel); i++) {
+        const ShaderRec *r = &recs[i].r;
+        const IdxEnt *ev = idx_find(r->vs), *ef = r->kind == 'G' ? idx_find(r->fs) : NULL;
+        ShaderBlob bv = {0}, bf = {0};
+        uint8_t *dv = ev ? blob_read(ev, &bv, files) : NULL, *df = ef ? blob_read(ef, &bf, files) : NULL;
+        if (!dv || (r->kind == 'G' && !df)) {
+            missing++;
+            sync_done++;
+        } else if (renderer_prepare(r, &bv, r->kind == 'G' ? &bf : NULL)) {
+            if (recs[i].own == 0) prepared++;
+            else if (recs[i].own == 1) prepared_seen++;
+            else prepared_cs++;
+        } else {
+            failed++;
+            sync_done++;
+        }
+        free(dv);
+        free(df);
+        int cur_done = sync_done + renderer_prepare_done();
+        if (cur_done > total) cur_done = total;
+        atomic_store_explicit(&g_prep_done, cur_done, memory_order_relaxed);
+        if (!shown_ui && can_ui && renderer_prepare_cold_misses() > 0 && (ms_now() - t0) >= 300.0) {
+            shown_ui = true;
+            atomic_store_explicit(&g_prep_show_ui, true, memory_order_release);
+            LOG("[shader-prep] cold shader builds detected (>300ms): displaying startup shader compilation UI\n");
+        }
+        if (progress && (((int)i + 1) & 7) == 0) progress(cur_done, total > 0 ? total : 1);
+    }
+
+    // Strictly wait for all startup shader builds to finish before returning to game init & audio.
+    while (!(cancel && *cancel) && renderer_prepare_pending() > 0) {
+        int cur_done = sync_done + renderer_prepare_done();
+        if (cur_done > total) cur_done = total;
+        atomic_store_explicit(&g_prep_done, cur_done, memory_order_relaxed);
+        if (!shown_ui && can_ui && renderer_prepare_cold_misses() > 0 && (ms_now() - t0) >= 300.0) {
+            shown_ui = true;
+            atomic_store_explicit(&g_prep_show_ui, true, memory_order_release);
+            LOG("[shader-prep] cold shader builds detected (>300ms): displaying startup shader compilation UI\n");
+        }
+        if (progress) progress(cur_done, total > 0 ? total : 1);
         struct timespec ts = {0, 5000000};
         nanosleep(&ts, NULL);
     }
+
     int bg_pending = renderer_prepare_pending();
     if (!(cancel && *cancel)) {
-        if (bg_pending == 0) {
-            renderer_prepare_end();
-        } else {
-            pthread_t wt;
-            if (pthread_create(&wt, NULL, prep_bg_waiter, NULL) == 0) pthread_detach(wt);
-            else renderer_prepare_end();
-        }
+        atomic_store_explicit(&g_prep_done, total, memory_order_relaxed);
+        atomic_store_explicit(&g_prep_saving, true, memory_order_release);
+        renderer_prepare_end();
     }
-    if (progress) progress(total + 1, total + 1);
+    atomic_store_explicit(&g_prep_saving, false, memory_order_release);
+    atomic_store_explicit(&g_prep_show_ui, false, memory_order_release);
+    atomic_store_explicit(&g_prep_active, false, memory_order_release);
+    if (progress) progress(total > 0 ? total : 1, total > 0 ? total : 1);
+
     for (int i = 0; i < idx_nfiles; i++) {
         if (files[i]) fclose(files[i]);
         if (idx_files[i].is_zst && idx_files[i].mem) {
@@ -794,12 +870,15 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
             idx_files[i].mem_sz = 0;
         }
     }
+    free(recs);
     free(files);
     free(list);
     free(seen);
-    LOG("[shader-prep] prepared %d shipped + %d seen + %d compute (%zu unique cs indexed; %d found, %d missing, %d failed, %d bg compiling); indexed %zu shaders in %d files (%d zst) in %.0f ms (index %.0f ms)\n",
+    uint32_t ui_frames = atomic_load_explicit(&g_prep_ui_frames, memory_order_relaxed);
+    LOG("[shader-prep] prepared %d shipped + %d seen + %d compute (%zu unique cs indexed; %d found, %d missing, %d failed, %d bg compiling, ui=%d, ui_frames=%u); indexed %zu shaders in %d files (%d zst) in %.0f ms (index %.0f ms)\n",
         prepared, prepared_seen, prepared_cs, idx_cs_n, prepared + prepared_seen + prepared_cs, missing, failed,
-        bg_pending, idx_n, idx_nfiles, idx_zst_files, ms_now() - t0, t_idx);
+        bg_pending, shown_ui ? 1 : 0, ui_frames,
+        idx_n, idx_nfiles, idx_zst_files, ms_now() - t0, t_idx);
     return true;
 }
 
@@ -807,5 +886,6 @@ void shader_prep_boot(const char *romfs) {
     const char *e = getenv("LARECOMP_SHADER_PREP");
     if (e && !atoi(e)) return;
     if (!romfs || !*romfs) return;
-    shader_prep_run(romfs, NULL, NULL);
+    g_prep_cancel = 0;
+    shader_prep_run(romfs, NULL, &g_prep_cancel);
 }

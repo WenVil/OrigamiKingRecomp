@@ -23,3 +23,7 @@ void ui_apply_sentinel_theme(float style_scale);
 // Draw shared animated Sentinel sci-fi loading screen onto the full active ImGui viewport.
 void ui_draw_loading_visual(double elapsed_sec, int stage, const char *status_text,
                             float sc, ImFont *font_title, ImFont *font_body);
+
+// Draw animated startup shader precompilation progress screen (blocking before gameplay/audio on cold cache).
+void ui_draw_shader_prep_visual(double elapsed_sec, int done, int total, bool indexing, bool saving,
+                                float sc, ImFont *font_title, ImFont *font_body);

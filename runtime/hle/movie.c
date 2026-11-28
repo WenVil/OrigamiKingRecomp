@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../hle.h"
 #include "../settings.h"
@@ -453,10 +454,25 @@ static void *self_state(Cpu *c) { return (void *)(uintptr_t)((uint64_t *)(uintpt
 
 static void signal_guest_event(Cpu *c, uint64_t event) {
     if (!event) return;
+    static uint64_t signal_event;
+    if (!signal_event) signal_event = guest_sym("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
+    if (!signal_event) return;
     uint64_t saved[8];
     memcpy(saved, c->x, sizeof saved);
     c->x[0] = event;
-    guest_call(c, guest_sym("_ZN2nn2os11SignalEventEPNS0_9EventTypeE"));
+    guest_call(c, signal_event);
+    memcpy(c->x, saved, sizeof saved);
+}
+
+static void clear_guest_event(Cpu *c, uint64_t event) {
+    if (!event) return;
+    static uint64_t clear_event;
+    if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
+    if (!clear_event) return;
+    uint64_t saved[8];
+    memcpy(saved, c->x, sizeof saved);
+    c->x[0] = event;
+    guest_call(c, clear_event);
     memcpy(c->x, saved, sizeof saved);
 }
 
@@ -840,6 +856,7 @@ typedef struct {
     AVFrame *pending[NPENDING];
     int64_t pending_time[NPENDING];
     int npending;
+    bool eos_in;       // input MOVIE_EOS already received: stop accepting input / emitting duplicate EOS
     bool eos_pending;
     int64_t eos_time;
     bool stopped;  // Stop / destroyed: no more events (see dec_stop)
@@ -874,14 +891,6 @@ static void buf_put(uint8_t *m, uint32_t size) {
     pthread_mutex_lock(&g_pool_lock);
     if (g_nbuf_pool < 64) g_buf_pool[g_nbuf_pool++].mem = m, g_buf_pool[g_nbuf_pool - 1].size = size;
     pthread_mutex_unlock(&g_pool_lock);
-}
-
-// Signal one of the game's decoder events unless the decoder was stopped. Under the lock so a Stop on another
-// thread can't slip between the check and the signal.
-static void dec_signal(Cpu *c, Decoder *d, int i) {
-    pthread_mutex_lock(&d->lock);
-    if (!d->stopped) signal_guest_event(c, d->events[i]);
-    pthread_mutex_unlock(&d->lock);
 }
 
 typedef struct NvnTexture NvnTexture;
@@ -946,48 +955,38 @@ static void dec_output_format(Decoder *d, MediaData *m) {
 static void dec_get_output_format(Cpu *c) { dec_output_format(self_state(c), md(c->x[1])); c->x[0] = 0; }
 static void dec_get_output_buffer_format(Cpu *c) { dec_output_format(self_state(c), md(c->x[2])); c->x[0] = 0; }
 
+static bool dec_can_accept_input_locked(const Decoder *d) {
+    if (d->stopped || d->eos_in || d->npending) return false;
+    int out_free = 0;
+    for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) out_free++;
+    if (out_free < 2) return false;
+    for (int i = 0; i < NIN; i++) if (!d->in_busy[i]) return true;
+    return false;
+}
+
 static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
     pthread_mutex_lock(&d->lock);
     d->stopped = false;
+    d->eos_in = false;
+    d->eos_pending = false;
     if (d->video && !d->video_counted) {
         d->video_counted = true;
         __atomic_add_fetch(&g_movie_video_active, 1, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&d->lock);
-    dec_signal(c, d, 0);  // all input buffers are free
-    c->x[0] = 0;
-}
-
-// slot 6: Stop. The game's player (0x7000912640) stops both decoders, stops its renderer threads, deletes the
-// decoders and nulls its pointers to them, and only then tells its decoder thread (0x70009114b0) to exit: an event
-// of ours still set by then wakes that thread into a virtual call through the null decoder (signal 11 after the
-// title's attract movie, when the thread was slow to run). A stopped hardware decoder signals nothing, so stop
-// signalling here and clear what is still set.
-static void dec_stop(Cpu *c) {
-    Decoder *d = self_state(c);
-    static uint64_t clear_event;
-    if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
-    pthread_mutex_lock(&d->lock);
-    if (!d->stopped) {
-        d->stopped = true;
-        if (d->video_counted) {
-            d->video_counted = false;
-            __atomic_sub_fetch(&g_movie_video_active, 1, __ATOMIC_RELEASE);
-        }
-        LOG("[movie] decoder %s stopped\n", d->video ? "video" : "audio");
-        uint64_t saved[8];
-        memcpy(saved, c->x, sizeof saved);
-        for (int i = 0; i < 4; i++)
-            if (d->events[i]) { c->x[0] = d->events[i]; guest_call(c, clear_event); }
-        memcpy(c->x, saved, sizeof saved);
-    }
+    if (!d->stopped) signal_guest_event(c, d->events[0]);  // all input buffers are free
     pthread_mutex_unlock(&d->lock);
     c->x[0] = 0;
 }
 
 static uint64_t n_acq_in, n_send, n_acq_out, n_get_out, n_rel_out, n_frames;
 static void movie_stats(void) {
+    static int dbg = -1;
+    if (dbg < 0) {
+        const char *e = getenv("LARECOMP_MOVIE_LOG");
+        dbg = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    if (!dbg) return;
     static uint64_t last;
     uint64_t now = n_acq_in + n_send + n_acq_out + n_rel_out;
     if (movie_skip_enabled() && n_frames == 0 && now > 400) return;
@@ -997,6 +996,28 @@ static void movie_stats(void) {
     last = now;
 }
 
+// slot 6: Stop. The game's player (0x7000912640) stops both decoders, stops its renderer threads, deletes the
+// decoders and nulls its pointers to them, and only then tells its decoder thread (0x70009114b0) to exit: an event
+// of ours still set by then wakes that thread into a virtual call through the null decoder (signal 11 after the
+// title's attract movie, when the thread was slow to run). A stopped hardware decoder signals nothing, so stop
+// signalling here and clear what is still set.
+static void dec_stop(Cpu *c) {
+    Decoder *d = self_state(c);
+    pthread_mutex_lock(&d->lock);
+    if (!d->stopped) {
+        d->stopped = true;
+        if (d->video_counted) {
+            d->video_counted = false;
+            __atomic_sub_fetch(&g_movie_video_active, 1, __ATOMIC_RELEASE);
+        }
+        LOG("[movie] decoder %s stopped (acq_in %llu send %llu frames %llu acq_out %llu get_out %llu rel_out %llu)\n",
+            d->video ? "video" : "audio", n_acq_in, n_send, n_frames, n_acq_out, n_get_out, n_rel_out);
+        for (int i = 0; i < 4; i++) clear_guest_event(c, d->events[i]);
+    }
+    pthread_mutex_unlock(&d->lock);
+    c->x[0] = 0;
+}
+
 static void dec_acquire_input(Cpu *c) {
     Decoder *d = self_state(c);
     n_acq_in++;
@@ -1004,13 +1025,29 @@ static void dec_acquire_input(Cpu *c) {
     pthread_mutex_lock(&d->lock);
     int out_free = 0;
     for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) out_free++;
-    if (out_free < 2 || d->npending) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }  // backpressure
+    if (d->stopped || d->eos_in || out_free < 2 || d->npending) {  // EOS or backpressure
+        bool backoff = d->eos_in || (!d->stopped && (out_free < 2 || d->npending));
+        clear_guest_event(c, d->events[0]);
+        pthread_mutex_unlock(&d->lock);
+        if (backoff) {
+            struct timespec ts = {0, 1000000};  // 1 ms backoff to prevent busy-spin if guest polls without WaitEvent
+            nanosleep(&ts, NULL);
+        }
+        c->x[0] = 1;
+        return;
+    }
     int idx = -1, free_n = 0;
     for (int i = 0; i < NIN; i++)
         if (!d->in_busy[i]) { if (idx < 0) idx = i; else free_n++; }
     if (idx >= 0) d->in_busy[idx] = true;
+    if (idx < 0 || free_n == 0) clear_guest_event(c, d->events[0]);
     pthread_mutex_unlock(&d->lock);
-    if (idx < 0) { c->x[0] = 1; return; }
+    if (idx < 0) {
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+        c->x[0] = 1;
+        return;
+    }
     *(int32_t *)(uintptr_t)c->x[1] = idx;
     if (c->x[2]) *(int32_t *)(uintptr_t)c->x[2] = free_n;
     c->x[0] = 0;
@@ -1102,35 +1139,43 @@ static void dec_send_input(Cpu *c) {
     int64_t time = (int64_t)c->x[4];
     uint32_t flags = (uint32_t)c->x[5];
     pthread_mutex_lock(&d->lock);
-    if (size > 0 && idx >= 0 && idx < NIN) {
-        av_packet_unref(d->pkt);
-        d->pkt->data = d->in_mem[idx] + off;
-        d->pkt->size = size;
-        d->pkt->pts = time;
-        avcodec_send_packet(d->ctx, d->pkt);
-    }
-    if (flags & MOVIE_EOS) avcodec_send_packet(d->ctx, NULL);
     bool produced = false;
-    while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
-        int64_t t = d->frame->pts != AV_NOPTS_VALUE ? d->frame->pts : time;
-        // keep order: queue behind anything already pending
-        if (d->npending || !emit_frame(d, d->frame, t, 0)) {
-            if (d->npending < NPENDING) {
-                d->pending[d->npending] = av_frame_clone(d->frame);
-                d->pending_time[d->npending++] = t;
-            } else {
-                LOG("[movie] output queue full, dropping frame\n");
-            }
+    if (!d->eos_in) {
+        if (size > 0 && idx >= 0 && idx < NIN) {
+            av_packet_unref(d->pkt);
+            d->pkt->data = d->in_mem[idx] + off;
+            d->pkt->size = size;
+            d->pkt->pts = time;
+            avcodec_send_packet(d->ctx, d->pkt);
         }
-        n_frames++;
-        produced = true;
+        if (flags & MOVIE_EOS) {
+            d->eos_in = true;
+            avcodec_send_packet(d->ctx, NULL);
+        }
+        while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
+            int64_t t = d->frame->pts != AV_NOPTS_VALUE ? d->frame->pts : time;
+            // keep order: queue behind anything already pending
+            if (d->npending || !emit_frame(d, d->frame, t, 0)) {
+                if (d->npending < NPENDING) {
+                    d->pending[d->npending] = av_frame_clone(d->frame);
+                    d->pending_time[d->npending++] = t;
+                } else {
+                    LOG("[movie] output queue full, dropping frame\n");
+                }
+            }
+            n_frames++;
+            produced = true;
+        }
+        if (flags & MOVIE_EOS) { d->eos_pending = true; d->eos_time = time; }
+        produced |= flush_pending(d);
     }
-    if (flags & MOVIE_EOS) { d->eos_pending = true; d->eos_time = time; }
-    produced |= flush_pending(d);
     if (idx >= 0 && idx < NIN) d->in_busy[idx] = false;
+    if (!d->stopped) {
+        if (dec_can_accept_input_locked(d)) signal_guest_event(c, d->events[0]);
+        else clear_guest_event(c, d->events[0]);
+        if (produced) signal_guest_event(c, d->events[1]);
+    }
     pthread_mutex_unlock(&d->lock);
-    dec_signal(c, d, 0);
-    if (produced) dec_signal(c, d, 1);
     c->x[0] = 0;
 }
 
@@ -1138,10 +1183,16 @@ static void dec_acquire_output(Cpu *c) {
     Decoder *d = self_state(c);
     n_acq_out++;
     pthread_mutex_lock(&d->lock);
-    if (!d->nready) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }
+    if (!d->nready) {
+        clear_guest_event(c, d->events[1]);
+        pthread_mutex_unlock(&d->lock);
+        c->x[0] = 1;
+        return;
+    }
     OutReady r = d->ready[0];
     memmove(d->ready, d->ready + 1, --d->nready * sizeof *d->ready);
     int remaining = d->nready;
+    if (remaining == 0) clear_guest_event(c, d->events[1]);
     pthread_mutex_unlock(&d->lock);
     *(int32_t *)(uintptr_t)c->x[1] = r.idx;
     if (c->x[2]) *(int64_t *)(uintptr_t)c->x[2] = r.time;
@@ -1207,13 +1258,15 @@ static void dec_get_output_buffer(Cpu *c) {
 static void dec_release_output(Cpu *c) {
     Decoder *d = self_state(c);
     n_rel_out++;
-    dec_signal(c, d, 0);  // input may be accepted again
     int i = (int)c->x[1];
     pthread_mutex_lock(&d->lock);
     if (i >= 0 && i < NOUT) d->out_busy[i] = false;
     bool produced = flush_pending(d);
+    if (!d->stopped) {
+        if (dec_can_accept_input_locked(d)) signal_guest_event(c, d->events[0]);
+        if (produced) signal_guest_event(c, d->events[1]);
+    }
     pthread_mutex_unlock(&d->lock);
-    if (produced) dec_signal(c, d, 1);
     c->x[0] = 0;
 }
 
@@ -1223,6 +1276,7 @@ static void dec_free(Decoder *d) {
     if (d->ctx) avcodec_free_context(&d->ctx);
     for (int i = 0; i < d->npending; i++) av_frame_free(&d->pending[i]);
     d->npending = d->nready = 0;
+    d->eos_in = d->eos_pending = false;
     av_frame_free(&d->frame);
     av_packet_free(&d->pkt);
     if (d->sws) sws_freeContext(d->sws), d->sws = NULL;
@@ -1254,6 +1308,7 @@ RT_ON_RESET(movie_reset) {
     g_ex_vt = g_dec_vt = 0;
     g_nbuf_pool = 0;  // (the HLE heap starts over)
     g_skip_held = false, g_skip_pressed_at = 0;
+    n_acq_in = n_send = n_acq_out = n_get_out = n_rel_out = n_frames = 0;
     __atomic_store_n(&g_movie_video_active, 0, __ATOMIC_RELEASE);
 }
 

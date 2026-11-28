@@ -725,18 +725,18 @@
       "id": "vk_wait_pipes",
       "label": "Shader compilation",
       "group": "Display",
-      "help": "Sync waits before drawing so new effects never pop in, with brief stutters; Async (recommended) compiles in the background for smooth pacing while Compute shaders precompile at boot.",
+      "help": "Async (recommended) keeps frame pacing smooth while startup shader precompilation builds and caches core pipelines before gameplay; Sync waits before drawing new mid-game effects.",
       "choices": [
-        {
-          "label": "Sync (Complete frames)",
-          "set": {
-            "vk_wait_pipes": "1"
-          }
-        },
         {
           "label": "Async (Smooth, recommended)",
           "set": {
             "vk_wait_pipes": "0"
+          }
+        },
+        {
+          "label": "Sync (Complete frames)",
+          "set": {
+            "vk_wait_pipes": "1"
           }
         }
       ],
@@ -748,18 +748,18 @@
       "id": "vk_copy_vertices",
       "label": "Safe vertex buffer copy",
       "group": "Advanced",
-      "help": "Copies dynamic vertex and index ranges for safe GPU frame overlap.",
+      "help": "Copies dynamic vertex and index ranges for safe GPU frame overlap (Off by default).",
       "choices": [
-        {
-          "label": "On",
-          "set": {
-            "vk_copy_vertices": "1"
-          }
-        },
         {
           "label": "Off",
           "set": {
             "vk_copy_vertices": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "vk_copy_vertices": "1"
           }
         }
       ],
@@ -774,15 +774,15 @@
       "help": "Overlaps frame fences with write-watch snapshots. Off by default for Origami King (VAMM ALIAS_BASE protection).",
       "choices": [
         {
-          "label": "On",
-          "set": {
-            "vk_gpu_overlap": "1"
-          }
-        },
-        {
           "label": "Off",
           "set": {
             "vk_gpu_overlap": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "vk_gpu_overlap": "1"
           }
         }
       ],

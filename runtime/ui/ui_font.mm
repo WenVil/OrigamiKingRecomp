@@ -628,3 +628,130 @@ void ui_draw_loading_visual(double elapsed_sec, int stage, const char *status_te
     ImGui::End();
     ImGui::PopStyleColor();
 }
+
+void ui_draw_shader_prep_visual(double elapsed_sec, int done, int total, bool indexing, bool saving,
+                                float sc, ImFont *font_title, ImFont *font_body) {
+    ImGuiIO &io = ImGui::GetIO();
+    ImVec2 ds = io.DisplaySize;
+    ImDrawList *dl = ImGui::GetBackgroundDrawList();
+
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ds,
+                                IM_COL32(8, 14, 24, 255), IM_COL32(14, 28, 42, 255),
+                                IM_COL32(8, 13, 20, 255), IM_COL32(5, 8, 14, 255));
+
+    float cx = ds.x * 0.5f;
+    float cy = ds.y * 0.37f;
+    float r_outer = 92.0f * sc;
+    float r_mid = 70.0f * sc;
+    float r_inner = 46.0f * sc;
+
+    float pulse = 0.5f + 0.5f * sinf((float)elapsed_sec * 3.2f);
+    dl->AddCircleFilled(ImVec2(cx, cy), r_outer * (1.18f + 0.06f * pulse),
+                        IM_COL32(36, 175, 210, (int)(18 + 16 * pulse)), 48);
+
+    float a0 = (float)elapsed_sec * 1.65f;
+    for (int i = 0; i < 3; i++) {
+        float sa = a0 + i * (6.2831853f / 3.0f);
+        dl->PathArcTo(ImVec2(cx, cy), r_outer, sa, sa + 1.35f, 28);
+        dl->PathStroke(IM_COL32(72, 224, 246, 225), 0, 3.5f * sc);
+    }
+
+    float a1 = -(float)elapsed_sec * 2.35f;
+    for (int i = 0; i < 2; i++) {
+        float sa = a1 + i * 3.1415926f;
+        dl->PathArcTo(ImVec2(cx, cy), r_mid, sa, sa + 2.1f, 28);
+        dl->PathStroke(IM_COL32(242, 198, 86, 215), 0, 2.8f * sc);
+    }
+
+    float ah = (float)elapsed_sec * 0.75f;
+    ImVec2 hex[6];
+    for (int i = 0; i < 6; i++) {
+        float ang = ah + i * (6.2831853f / 6.0f);
+        hex[i] = ImVec2(cx + cosf(ang) * r_inner, cy + sinf(ang) * r_inner);
+    }
+    dl->AddPolyline(hex, 6, IM_COL32(110, 232, 248, (int)(155 + 80 * pulse)), ImDrawFlags_Closed, 2.2f * sc);
+
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ds);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+    ImGui::Begin("##shader_prep_ui", NULL,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+
+    if (font_body) ImGui::PushFont(font_body);
+
+    const char *title = ui_tr(STR_SHADER_PREP_TITLE);
+    if (font_title) ImGui::PushFont(font_title);
+    ImVec2 ts = ImGui::CalcTextSize(title);
+    ImGui::SetCursorPos(ImVec2((ds.x - ts.x) * 0.5f, cy + r_outer + 32.0f * sc));
+    ImGui::TextColored(ImVec4(0.95f, 0.79f, 0.36f, 1.0f), "%s", title);
+    if (font_title) ImGui::PopFont();
+
+    float bar_w = fminf(ds.x * 0.56f, 620.0f * sc);
+    float bar_h = 14.0f * sc;
+    float bar_x = (ds.x - bar_w) * 0.5f;
+    float bar_y = cy + r_outer + 94.0f * sc;
+    dl->AddRectFilled(ImVec2(bar_x, bar_y), ImVec2(bar_x + bar_w, bar_y + bar_h),
+                      IM_COL32(18, 30, 44, 235), bar_h * 0.5f);
+
+    if (indexing || total <= 0) {
+        float seg_w = bar_w * 0.28f;
+        float pos = 0.5f - 0.5f * cosf((float)elapsed_sec * 2.4f);
+        float sx0 = bar_x + (bar_w - seg_w) * pos;
+        dl->AddRectFilled(ImVec2(sx0, bar_y), ImVec2(sx0 + seg_w, bar_y + bar_h),
+                          IM_COL32(56, 212, 236, 240), bar_h * 0.5f);
+    } else {
+        int clamped_done = done < 0 ? 0 : (done > total ? total : done);
+        float target_frac = saving ? 1.0f : (float)clamped_done / (float)total;
+        static float smooth_frac = 0.0f;
+        if (elapsed_sec < 0.08 || target_frac < smooth_frac - 0.1f) smooth_frac = target_frac;
+        else if (saving || clamped_done >= total) smooth_frac = 1.0f;
+        else smooth_frac += (target_frac - smooth_frac) * 0.22f;
+        float fill_w = bar_w * fmaxf(0.0f, fminf(1.0f, smooth_frac));
+        if (fill_w > 1.0f) {
+            dl->AddRectFilled(ImVec2(bar_x, bar_y), ImVec2(bar_x + fill_w, bar_y + bar_h),
+                              IM_COL32(48, 198, 230, 245), bar_h * 0.5f);
+            float sweep = fmodf((float)elapsed_sec * 0.85f, 1.35f) - 0.20f;
+            float hi_w = bar_w * 0.18f;
+            float hx0 = fmaxf(bar_x, bar_x + sweep * fill_w);
+            float hx1 = fminf(bar_x + fill_w, hx0 + hi_w);
+            if (hx1 > hx0 + 2.0f) {
+                dl->AddRectFilled(ImVec2(hx0, bar_y), ImVec2(hx1, bar_y + bar_h),
+                                  IM_COL32(165, 246, 255, 165), bar_h * 0.5f);
+            }
+        }
+    }
+    dl->AddRect(ImVec2(bar_x, bar_y), ImVec2(bar_x + bar_w, bar_y + bar_h),
+                IM_COL32(84, 170, 206, 175), bar_h * 0.5f);
+
+    char stat_buf[192];
+    if (indexing || total <= 0) {
+        snprintf(stat_buf, sizeof stat_buf, "%s", ui_tr(STR_SHADER_PREP_SCANNING));
+    } else if (saving) {
+        snprintf(stat_buf, sizeof stat_buf, "%s", ui_tr(STR_SHADER_PREP_SAVING));
+    } else {
+        int clamped_done = done < 0 ? 0 : (done > total ? total : done);
+        int pct = (int)((clamped_done * 100LL) / total);
+        snprintf(stat_buf, sizeof stat_buf, ui_tr(STR_SHADER_PREP_PROGRESS_FMT), clamped_done, total, pct);
+    }
+    ImVec2 ss = ImGui::CalcTextSize(stat_buf);
+    ImGui::SetCursorPos(ImVec2((ds.x - ss.x) * 0.5f, bar_y + bar_h + 22.0f * sc));
+    ImGui::TextColored(ImVec4(0.90f, 0.96f, 1.0f, 1.0f), "%s", stat_buf);
+
+    const char *hint = ui_tr(STR_SHADER_PREP_HINT);
+    float max_hint_w = fminf(ds.x * 0.78f, 920.0f * sc);
+    ImVec2 hs = ImGui::CalcTextSize(hint, NULL, false, max_hint_w);
+    ImGui::SetCursorPos(ImVec2((ds.x - hs.x) * 0.5f, bar_y + bar_h + 62.0f * sc));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + max_hint_w);
+    ImGui::TextColored(ImVec4(0.66f, 0.80f, 0.88f, 0.96f), "%s", hint);
+    ImGui::PopTextWrapPos();
+
+    const char *close_hint = ui_tr(STR_SHADER_PREP_CLOSE_HINT);
+    ImVec2 cs = ImGui::CalcTextSize(close_hint);
+    ImGui::SetCursorPos(ImVec2((ds.x - cs.x) * 0.5f, ds.y - 52.0f * sc));
+    ImGui::TextDisabled("%s", close_hint);
+
+    if (font_body) ImGui::PopFont();
+    ImGui::End();
+    ImGui::PopStyleColor();
+}

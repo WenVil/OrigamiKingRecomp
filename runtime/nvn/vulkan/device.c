@@ -298,8 +298,10 @@ void vk_log_memory(const char *why) {
 #define PCACHE_FILE "cache/vk_pipelines.bin"
 #define PCACHE_TAG "cache/vk_pipelines.bin.tag"
 static size_t pcache_saved;  // bytes of the last save (or load)
+static bool pcache_warm;     // true when a valid pipeline cache file was loaded at device init
 static _Atomic bool pcache_cleared;
 void vk_pipeline_cache_save(void);
+bool renderer_pipeline_cache_warm(void) { return pcache_warm && !atomic_load_explicit(&pcache_cleared, memory_order_acquire); }
 
 int vk_clear_shader_cache(void) {
     int n = vk_clear_spirv_cache();
@@ -604,6 +606,7 @@ static void create_device(void) {
     free(data);
     if (pc.initialDataSize) LOG("[vk] pipeline cache: loaded %zu bytes\n", pc.initialDataSize);
     pcache_saved = pc.initialDataSize;
+    pcache_warm = pc.initialDataSize > 0;
     pthread_t t;  // (kept every few minutes while it grows, not only at a clean exit)
     pthread_create(&t, NULL, pipeline_cache_saver, NULL);
     pthread_detach(t);
@@ -665,18 +668,29 @@ static VkPresentModeKHR present_mode(void) {
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
-static void create_swapchain(void) {
+static bool create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
-    int w, h;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) != VK_SUCCESS) return false;
+    int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
-    if (!ext.width || !ext.height) return;  // minimised
+    if (w <= 0 || h <= 0) return false;  // minimised
+    VkExtent2D ext;
+    if (caps.currentExtent.width != UINT32_MAX) {
+        ext = caps.currentExtent;
+    } else {
+        ext = (VkExtent2D){(uint32_t)w, (uint32_t)h};
+        if (ext.width < caps.minImageExtent.width) ext.width = caps.minImageExtent.width;
+        if (ext.width > caps.maxImageExtent.width) ext.width = caps.maxImageExtent.width;
+        if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+        if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    }
+    if (!ext.width || !ext.height) return false;  // minimised / zero-sized surface
     uint32_t nf = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64];
     if (nf > 64) nf = 64;
     vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &nf, fmts);
+    if (!nf) return false;
     // scanout shows the bytes the game wrote (see the raw views in the present pass): a UNORM swapchain like Metal's
     VkSurfaceFormatKHR sf = fmts[0];
     for (uint32_t i = 0; i < nf; i++)
@@ -712,12 +726,13 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+    return true;
 }
 
-static void recreate_swapchain(void) {
+static bool recreate_swapchain(void) {
     rec_drain();  // (every queued present and submission made: the queue is idle for the wait)
     vkDeviceWaitIdle(g_vk.dev);
-    create_swapchain();
+    return create_swapchain();
 }
 
 // Time this thread spends waiting here - for a frame slot's GPU work, a window image, the presentation engine -
@@ -768,9 +783,9 @@ static Frame cur_frame;
 bool vk_frame_begin(const float clear[4]) {
     cur_frame.ok = false;
     if (rq_stopping()) return false;  // quitting: no window image after the window closed (#40)
-    int w, h;
+    int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (!w || !h) return false;  // minimised
+    if (w <= 0 || h <= 0) { SDL_Delay(16); return false; }  // minimised
     // The last present (the recorder's, record.c) must be done before the swapchain is used again - acquire and present
     // on the same swapchain are not allowed at the same time - and it may have asked for a new swapchain
     WAITING(rec_wait_presents(rec_presents_queued()));
@@ -778,10 +793,16 @@ bool vk_frame_begin(const float clear[4]) {
     int cur_vsync = g_settings.vsync_mode, cur_accel = rt_speed_mult() > 1;
     bool vsync_changed = last_vsync >= 0 && (cur_vsync != last_vsync || (cur_accel != last_accel && present_mode() != cur_sc_present_mode));
     last_vsync = cur_vsync, last_accel = cur_accel;
-    if (atomic_exchange_explicit(&g_want_swapchain_recreate, false, memory_order_acq_rel) || vsync_changed || rec_present_recreate())
-        recreate_swapchain();
-    if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
-    if (!g_vk.swapchain) return false;
+    bool need_recreate = atomic_exchange_explicit(&g_want_swapchain_recreate, false, memory_order_acq_rel) || vsync_changed || rec_present_recreate() ||
+                         !g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height;
+    if (need_recreate) {
+        if (!recreate_swapchain()) {
+            vk_request_swapchain_recreate();
+            SDL_Delay(16);
+            return false;
+        }
+    }
+    if (!g_vk.swapchain) { SDL_Delay(16); return false; }
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
     if (trace) LOG("[vk] frame begin %dx%d (swapchain %ux%u)\n", w, h, g_vk.sc_extent.width, g_vk.sc_extent.height);
@@ -791,11 +812,33 @@ bool vk_frame_begin(const float clear[4]) {
     VkResult r;
     WAITING_AT(1, r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image));
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        recreate_swapchain();
+        if (!recreate_swapchain()) {
+            vk_request_swapchain_recreate();
+            SDL_Delay(16);
+            return false;
+        }
         WAITING_AT(1, r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE,
                                           &cur_frame.image));
     }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) vk_request_swapchain_recreate();
+        static uint64_t acq_log_ns;
+        static int acq_log_n, acq_suppressed;
+        uint64_t now_ns = plat_now_ns();
+        if (acq_log_n < 3 || now_ns - acq_log_ns >= 5000000000ull) {
+            if (acq_suppressed > 0)
+                LOG("[vk] acquire failed: %d (suppressed %d repeats)\n", r, acq_suppressed);
+            else
+                LOG("[vk] acquire failed: %d\n", r);
+            acq_log_ns = now_ns;
+            acq_log_n++;
+            acq_suppressed = 0;
+        } else {
+            acq_suppressed++;
+        }
+        SDL_Delay(16);
+        return false;
+    }
     cur_frame.acquired = acquire_sem[slot];
     cur_frame.id++;
     cur_frame.secondary = false;
@@ -1528,7 +1571,8 @@ int ui_run(void) {
     extern bool rt_interactive_loading(void);
     for (;;) {
         if (rt_reboot_requested()) return rt_reboot_requested();  // (runtime/main.c tears the game down)
-        const bool loading = rt_interactive_loading() && !renderer_first_frame_ready();
+        const bool prep_ui = shader_prep_ui_active();
+        const bool loading = (rt_interactive_loading() || prep_ui) && !renderer_first_frame_ready();
         SDL_Event e;
         while (loading ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, 16)) {
             input_rumble_poll();
@@ -1538,6 +1582,7 @@ int ui_run(void) {
             else if (e.type == SDL_EVENT_WINDOW_RESTORED)
                 atomic_store_explicit(&g_win_focused, (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0, memory_order_relaxed);
             if (e.type == SDL_EVENT_QUIT) {
+                shader_prep_request_cancel();
                 input_rumble_stop();
                 input_led_stop();
                 LOG("window closed\n");
@@ -1552,7 +1597,7 @@ int ui_run(void) {
         }
         if (loading) {
             rq_on();
-            rq_loading(4);
+            rq_loading(prep_ui ? 5 : 4);
             SDL_Delay(16);
         }
         menu_apply_window_requests(window);

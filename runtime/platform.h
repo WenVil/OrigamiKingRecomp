@@ -62,8 +62,10 @@ uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (use
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };
 #ifdef _WIN32
 void plat_thread_perf_core(int role);
+void plat_thread_below_normal(void);
 #else
 static inline void plat_thread_perf_core(int role) { (void)role; }
+static inline void plat_thread_below_normal(void) {}
 #endif
 
 // ---- process

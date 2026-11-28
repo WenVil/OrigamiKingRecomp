@@ -875,20 +875,30 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) { return guest_copy_ex(ad
 
 // ================================================================== worker threads (shader / pipeline builds)
 // First-use compiles run off the render thread; draws needing them are skipped until ready (as on Metal).
+// Runtime draw/dispatch compiles go into the high-priority lane so background prep never starves active rendering.
 // LARECOMP_SYNC_SHADERS=1 builds on first use, blocking (deterministic tests).
 typedef struct Job { void (*fn)(void *); void *arg; struct Job *next; } Job;
-static Job *jobs_head, *jobs_tail;
+static Job *jobs_hi_head, *jobs_hi_tail;
+static Job *jobs_lo_head, *jobs_lo_tail;
 static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 
 static void *worker(void *a) {
     (void)a;
+    plat_thread_below_normal();
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
-        while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
-        Job *j = jobs_head;
-        jobs_head = j->next;
-        if (!jobs_head) jobs_tail = NULL;
+        while (!jobs_hi_head && !jobs_lo_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
+        Job *j;
+        if (jobs_hi_head) {
+            j = jobs_hi_head;
+            jobs_hi_head = j->next;
+            if (!jobs_hi_head) jobs_hi_tail = NULL;
+        } else {
+            j = jobs_lo_head;
+            jobs_lo_head = j->next;
+            if (!jobs_lo_head) jobs_lo_tail = NULL;
+        }
         pthread_mutex_unlock(&jobs_lock);
         j->fn(j->arg);
         free(j);
@@ -936,27 +946,36 @@ static void run_translate(void (*fn)(void *), void *arg) {
     pthread_mutex_unlock(&tjobs_lock);
 }
 
-static void run_job(void (*fn)(void *), void *arg) {
+static void run_job_prio(void (*fn)(void *), void *arg, bool high) {
     if (sync_shaders()) { fn(arg); return; }
     static bool started;
     if (!started) {
         started = true;
-        // first entry into an area builds dozens of pipelines at once: use most of the CPU (draws wait for them)
-        int n = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
-        if (n <= 0) n = SDL_GetNumLogicalCPUCores();
-        n -= 4;
+        // first entry into an area builds dozens of pipelines at once: leave 2+ logical cores for UI/render/game threads
+        int cpus = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
+        if (cpus <= 0) cpus = SDL_GetNumLogicalCPUCores();
+        int max_w = cpus > 2 ? cpus - 2 : 1;
+        int n = cpus - 4;
         if (n < 4) n = 4;
+        if (n > max_w) n = max_w;
         if (n > 16) n = 16;
         for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, worker, NULL); }
     }
     Job *j = malloc(sizeof *j);
     j->fn = fn; j->arg = arg; j->next = NULL;
     pthread_mutex_lock(&jobs_lock);
-    if (jobs_tail) jobs_tail->next = j; else jobs_head = j;
-    jobs_tail = j;
+    if (high) {
+        if (jobs_hi_tail) jobs_hi_tail->next = j; else jobs_hi_head = j;
+        jobs_hi_tail = j;
+    } else {
+        if (jobs_lo_tail) jobs_lo_tail->next = j; else jobs_lo_head = j;
+        jobs_lo_tail = j;
+    }
     pthread_cond_signal(&jobs_cond);
     pthread_mutex_unlock(&jobs_lock);
 }
+static void run_job(void (*fn)(void *), void *arg) { run_job_prio(fn, arg, true); }
+static void run_job_low(void (*fn)(void *), void *arg) { run_job_prio(fn, arg, false); }
 
 // ================================================================== state
 typedef struct {
@@ -6198,31 +6217,43 @@ static CsProg *compute_program(NvnProgram *np) {
 
 // ================================================================== shader preparation (shader_prep.h)
 // Each record: translated here (one thread, the translator isn't re-entrant), compiled and built on the worker
-// threads (run_job), kept in the prep_* tables for the game.
-typedef struct { void (*fn)(void *); void *arg; } PrepJob;
+// threads (run_job_low), kept in the prep_* tables for the game.
+static _Atomic int prep_records_done;
+typedef struct { void (*fn)(void *); void *arg; bool counts_record; } PrepJob;
 static void prep_job_run(void *a) {
     PrepJob *j = a;
+    bool count_rec = j->counts_record;
     j->fn(j->arg);
     free(j);
+    if (count_rec) atomic_fetch_add(&prep_records_done, 1);
     prep_pending--;
 }
-static void prep_job(void (*fn)(void *), void *arg) {
+static void prep_job_ex(void (*fn)(void *), void *arg, bool counts_record) {
     PrepJob *j = malloc(sizeof *j);
-    j->fn = fn, j->arg = arg;
+    j->fn = fn, j->arg = arg, j->counts_record = counts_record;
     prep_pending++;
-    run_job(prep_job_run, j);
+    run_job_low(prep_job_run, j);
 }
 
 static _Atomic int prep_pipe_dups;  // records whose pipeline another record already made
 static uint64_t prep_pc_hit0, prep_pc_miss0, prep_spv_hit0, prep_spv_miss0;
 bool renderer_prepare_begin(void) {
     if (g_vk.dev == VK_NULL_HANDLE) return false;
+    atomic_store(&prep_records_done, 0);
     prep_pc_hit0 = atomic_load(&stat_pcache_hits);
     prep_pc_miss0 = atomic_load(&stat_pcache_misses);
     vk_spirv_cache_stats(&prep_spv_hit0, &prep_spv_miss0);
     return true;
 }
 int renderer_prepare_pending(void) { return prep_pending; }
+int renderer_prepare_done(void) { return atomic_load(&prep_records_done); }
+uint64_t renderer_prepare_cold_misses(void) {
+    uint64_t spv_hit1 = 0, spv_miss1 = 0;
+    vk_spirv_cache_stats(&spv_hit1, &spv_miss1);
+    uint64_t pc_miss1 = atomic_load(&stat_pcache_misses);
+    return (pc_miss1 >= prep_pc_miss0 ? pc_miss1 - prep_pc_miss0 : 0) +
+           (spv_miss1 >= prep_spv_miss0 ? spv_miss1 - prep_spv_miss0 : 0);
+}
 static void gpl_probe(void);
 static void gpl_probe_note(Pipe *pp);
 void renderer_prepare_end(void) {
@@ -6242,6 +6273,7 @@ void renderer_prepare_end(void) {
             n, ncs,
             (unsigned long long)(pc_hit1 - prep_pc_hit0), (unsigned long long)(pc_miss1 - prep_pc_miss0),
             (unsigned long long)(spv_hit1 - prep_spv_hit0), (unsigned long long)(spv_miss1 - prep_spv_miss0));
+        vk_log_memory("after shader-prep");
         if (g_vk.gpl_probe) gpl_probe();
     }
 }
@@ -6270,7 +6302,7 @@ static void prep_pipeline(void *arg) {
         if (asp & VK_IMAGE_ASPECT_STENCIL_BIT) stencil = b;
     }
     const PipeIn in = {r->attrib, r->nattrib, r->stream, r->nstream, r->color, r->channel_mask, r->blend_on, r->blend,
-                       r->a2c, r->topo, r->poly_fill, 0};
+                       r->a2c, r->topo, r->poly_fill, (r->flags & SR_DEPTH_CLAMP) ? 1 : 0};
     pipe_key_fill(&a->pp->k, pr, &in, color, ncolor, depth, stencil, r->samples ? r->samples : 1, NULL);
     uint64_t ph = hash_words(0xcbf29ce484222325ull, &a->pp->k, sizeof a->pp->k);
     if (!ph) ph = 1;
@@ -6290,13 +6322,13 @@ static void prep_pipeline(void *arg) {
 bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlob *fsb) {
     if (r->kind == 'C') {
         uint64_t ck = cs_content_key(r->vs, r->local);
-        if (PREP_GET(prep_cs, ck)) return true;
+        if (PREP_GET(prep_cs, ck)) { atomic_fetch_add(&prep_records_done, 1); return true; }
         CsProg *cp = calloc(1, sizeof *cp);
         cp->code = r->vs;  // (prepared: its content hash, for the build logs)
         memcpy(cp->local, r->local, sizeof cp->local);
         if (!translate_compute(cp, vsb->code, vsb->const_offset ? vsb->const_offset : 0x10000, 0)) return false;
         PREP_PUT(prep_cs, ck, cp);
-        prep_job(build_compute, cp);
+        prep_job_ex(build_compute, cp, true);
         return true;
     }
     // the keys the draw path makes for this state (draw_)
@@ -6322,14 +6354,14 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
         p->code[0] = p->code[1] = 0;  // (the game files' copies are gone after this call)
         PREP_PUT(prep_progs, ck, p);  // (failed ones too: the game then skips them as it would its own)
         if (!ok) return false;
-        prep_job(compile_program, p);
+        prep_job_ex(compile_program, p, false);
     }
     if (atomic_load(&p->state) == 2) return false;
     PrepPipe *a = calloc(1, sizeof *a);
     a->pp = calloc(1, sizeof *a->pp);
     a->pp->k.prog = p;
     a->r = *r;
-    prep_job(prep_pipeline, a);
+    prep_job_ex(prep_pipeline, a, true);
     return true;
 }
 
@@ -6543,7 +6575,8 @@ static void rec_from_state(ShaderRec *r, bool flip_x, uint32_t mode) {
     r->kind = 'G';
     r->vs = shader_stage_hash(&st.program->stages[0]);
     r->fs = shader_stage_hash(&st.program->stages[1]);
-    r->flags = (nvn_window_origin() == 0 ? SR_FLIP_Y : 0) | (nvn_depth_mode() == 0 ? SR_DEPTH_MINUS_ONE : 0) | (flip_x ? SR_FLIP_X : 0);
+    r->flags = (nvn_window_origin() == 0 ? SR_FLIP_Y : 0) | (nvn_depth_mode() == 0 ? SR_DEPTH_MINUS_ONE : 0) |
+               (flip_x ? SR_FLIP_X : 0) | (st.depth_clamp ? SR_DEPTH_CLAMP : 0);
     r->nattrib = (uint8_t)(st.nattrib < 16 ? st.nattrib : 16);
     memcpy(r->attrib, st.attrib, sizeof r->attrib[0] * r->nattrib);
     r->nstream = (uint8_t)(st.nstream < 16 ? st.nstream : 16);
