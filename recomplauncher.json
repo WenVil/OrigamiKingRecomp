@@ -2,7 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "OrigamiKingRecomp",
-  "repo": "OrigamiKingRecomp/OrigamiKingRecomp",
+  "repo": "WenVil/OrigamiKingRecomp",
   "inputs": [
     {
       "id": "game",
