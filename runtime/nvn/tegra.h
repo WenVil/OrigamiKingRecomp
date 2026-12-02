@@ -28,9 +28,10 @@ typedef struct {
     uint32_t block_height_log2, block_depth_log2;
 } LevelLayout;
 
-// Default block height for a texture (what the NVN driver picks), and the full storage layout.
+// Default block height/depth for a texture (what the NVN driver picks), BNTX packaged override, and storage layout.
 uint32_t tegra_default_block_height_log2(uint32_t height_in_blocks);
 void tegra_layout_init(TexLayout *t);
+void tegra_layout_apply_packaged(TexLayout *t, uint64_t packaged_layout);
 LevelLayout tegra_level(const TexLayout *t, uint32_t level);
 uint64_t tegra_layer_size(const TexLayout *t);
 uint64_t tegra_total_size(const TexLayout *t);

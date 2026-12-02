@@ -285,21 +285,35 @@ void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags as
 }
 
 // Images destroyed by the guest are kept until the submissions that may use them have completed.
+// Protected by dead_lock: both the render thread (views/images/collect) and guest threads (VAMM unmap) mutate dead[].
 typedef struct { VkImage img; VmaAllocation mem; VkImageView view; VkBuffer buf; VkDeviceMemory bmem; uint64_t seq; } Dead;
 static Dead *dead;
 static int ndead, cap_dead;
+static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
 static void views_forget(TexBackend *b);
 
 void vk_collect_dead(void) {
     uint64_t done = vk_completed_seq();
-    int k = 0;
-    for (int i = 0; i < ndead; i++) {
-        if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
-        if (dead[i].view) vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else if (dead[i].buf) { vkDestroyBuffer(g_vk.dev, dead[i].buf, NULL); vkFreeMemory(g_vk.dev, dead[i].bmem, NULL); }
-        else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+    Dead ready[128];
+    for (;;) {
+        int nready = 0, k = 0;
+        pthread_mutex_lock(&dead_lock);
+        for (int i = 0; i < ndead; i++) {
+            if (dead[i].seq <= done && nready < (int)(sizeof ready / sizeof ready[0])) {
+                ready[nready++] = dead[i];
+            } else {
+                dead[k++] = dead[i];
+            }
+        }
+        ndead = k;
+        pthread_mutex_unlock(&dead_lock);
+        for (int i = 0; i < nready; i++) {
+            if (ready[i].view) vkDestroyImageView(g_vk.dev, ready[i].view, NULL);
+            else if (ready[i].buf) { vkDestroyBuffer(g_vk.dev, ready[i].buf, NULL); vkFreeMemory(g_vk.dev, ready[i].bmem, NULL); }
+            else vmaDestroyImage(g_vk.vma, ready[i].img, ready[i].mem);
+        }
+        if (nready < (int)(sizeof ready / sizeof ready[0])) break;
     }
-    ndead = k;
 }
 
 // The sRGB / UNORM counterpart of a colour format (VK_FORMAT_UNDEFINED: none). (g_vk.lean_usage format lists)
@@ -472,9 +486,17 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 }
 
 static void defer(Dead d) {
-    if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
+    pthread_mutex_lock(&dead_lock);
     d.seq = vk_pending_seq();
+    if (ndead == cap_dead) {
+        int ncap = cap_dead ? cap_dead * 2 : 256;
+        Dead *nd = realloc(dead, (size_t)ncap * sizeof *dead);
+        if (!nd) FATAL("[vk] defer: out of memory (cap=%d)\n", ncap);
+        dead = nd;
+        cap_dead = ncap;
+    }
     dead[ndead++] = d;
+    pthread_mutex_unlock(&dead_lock);
 }
 
 void vk_defer_image(VkImage img, VmaAllocation mem) { defer((Dead){.img = img, .mem = mem}); }

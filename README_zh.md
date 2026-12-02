@@ -8,7 +8,10 @@
 
 ## 1. 项目简介、公测定位与版权声明
 
-- **当前版本阶段：** **`v0.1.0-beta.4`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+- **当前版本阶段：** **`v0.1.0-beta.5`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+  - **`v0.1.0-beta.5` 核心修复说明：**
+    - **3D 光照探针纹理布局修复：** 修复 `NVNpackagedTextureLayout` 的高低半字节 `block_height_log2` / `block_depth_log2` 解析与保持逻辑（`runtime/nvn/objects.c`、`runtime/nvn/tegra.c`），根治野餐之路等场景天穹死黑与光照探针异常着色问题。
+    - **P0 GPU Fault / 竞态 / 泄漏稳定性修复：** 为渲染延迟回收队列（`dead[]`）增加互斥锁与 `_Atomic` 序号；解除 `vamm_unmap_sync` 的 64 条 VImp 截断并在 `plat_decommit` 前完整排空渲染线程与在途 GPU Fence；将 Compute 着色器表 `g_cs_tab` 扩容至 `2048` 避免全作 449 个 Compute 溢出；修复 `VK_EXT_device_fault` 诊断屏蔽并附带最近 GPU 操作环与 BDA 反查；消除 NVN 纹理重建、内存池孤儿纹理、描述符池及 NV12 镜像泄漏（`GAMELIB_ID` 保持不变，老玩家现有 `lasgame_*.dll` 无需重编即可直接升级）。
 - **唯一支持的游戏版本：** **`v1.0.1`**
   - Title ID：`0100A3900C3E2000`
   - `exefs/main` Build ID：`E74395F066FD8CCB51EC17B39B3DA2C8CF520089`（短前缀：`E74395F066FD8CCB`）
@@ -27,8 +30,8 @@
 - **处理器：** 支持 **AVX2** 指令集的 x86-64 CPU（`-march=x86-64-v3`，启动时自动检测）
 - **显卡：** 支持 **Vulkan 1.3** 的显卡及最新官方驱动（系统 `vulkan-1.dll`）
 
-### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.4-windows.zip`）
-1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.4-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
+### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.5-windows.zip`）
+1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.5-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
 2. **启动程序**：双击 `OrigamiKingRecomp.exe` *(**无需安装 MSYS2、Python 或任何外部编译器** —— 发行包已内置独立 `lasgen` 代码生成器与精简预构建 `Zig 0.17.0` 工具链；亦内置 [`recomplauncher.json`](recomplauncher.json) 支持 RecompLauncher 一键接入)*。
 3. **选择游戏目录**：点击浏览并选择已解包好的文件夹（需直接包含 `exefs/` 与 `romfs/` 子目录）。
 4. **等待一次性本机重编译**：首次启动将全自动把你自备的 Switch 机器码重编译为原生 `lasgame_E74395F066FD8CCB.dll`。
@@ -148,7 +151,7 @@ bash tools/test_translate_ops.sh
 bash tools/test_spirv_val.sh
 ```
 
-其余 C 宿主边界单测（`tools/test_am_applet.c`、`tools/test_m4b_60fps.c`、`tools/test_m4a_scale.c`、`tools/test_m3a_interval.c`、`tools/test_fiber.c`、`tools/test_movie_extractor.c`）亦可在 UCRT64 环境下使用 `clang` 搭配对应 `runtime/` 源码直接编译运行。
+其余 C 宿主边界单测可通过 `bash tools/run_c_tests.sh` 在 MSYS2 UCRT64 环境一键编译运行（涵盖 `tools/test_beta5_p0.c`、`tools/test_tegra_layout.c`、`tools/test_am_applet.c`、`tools/test_m4b_60fps.c`、`tools/test_m4a_scale.c`、`tools/test_m3a_interval.c`、`tools/test_fiber.c`、`tools/test_movie_extractor.c`）。
 
 ---
 

@@ -8,7 +8,10 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 ## 1. Overview, Public Beta Status & Legal Notice
 
-- **Release Stage:** **`v0.1.0-beta.4` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+- **Release Stage:** **`v0.1.0-beta.5` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+  - **What's New in `v0.1.0-beta.5`:**
+    - **3D Light-Probe Texture Layout Fix:** Fixed `NVNpackagedTextureLayout` `block_height_log2` / `block_depth_log2` nibble decoding and preservation (`runtime/nvn/objects.c`, `runtime/nvn/tegra.c`), resolving pitch-black sky / over-exposed / darkened light-probe lighting artifacts (such as Prairie Picotin).
+    - **P0 GPU Fault, Concurrency & Memory Leak Fixes:** Mutex-protected deferred Vulkan destroy queue (`dead_lock`) with `_Atomic` timeline counters, drained & synchronized `vamm_unmap_sync` across arbitrary VImp spans before `plat_decommit`, expanded `g_cs_tab` to `2048` slots for all 449 Compute shaders, repaired `VK_EXT_device_fault` diagnostics with recent-op ring + BDA reverse lookup, and closed NVN texture/memory-pool/descriptor-pool/NV12 leaks (`GAMELIB_ID` unchanged — existing `lasgame_*.dll` files remain valid without recompilation).
 - **Supported Game Version:** **v1.0.1 only**
   - Title ID: `0100A3900C3E2000`
   - `exefs/main` Build ID: `E74395F066FD8CCB51EC17B39B3DA2C8CF520089` (short prefix: `E74395F066FD8CCB`)
@@ -27,8 +30,8 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 - **CPU:** x86-64 with **AVX2** support (`-march=x86-64-v3`, verified at startup)
 - **GPU:** Vulkan **1.3** capable graphics card and up-to-date driver (`vulkan-1.dll`)
 
-### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.4-windows.zip`)
-1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.4-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
+### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.5-windows.zip`)
+1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.5-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
 2. **Launch** `OrigamiKingRecomp.exe` directly *(no MSYS2, Python, Clang, or external compiler required — frozen `lasgen/` and slimmed `zig/` are bundled; also compatible with RecompLauncher via [`recomplauncher.json`](recomplauncher.json))*.
 3. **Select your game folder** containing the pre-extracted `exefs/` and `romfs/` subdirectories.
 4. **Wait for one-time local static recompilation** to generate and compile `lasgame_E74395F066FD8CCB.dll` on your machine.
@@ -148,7 +151,7 @@ bash tools/test_translate_ops.sh
 bash tools/test_spirv_val.sh
 ```
 
-Standalone host C unit tests (`tools/test_am_applet.c`, `tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`, `tools/test_m3a_interval.c`, `tools/test_fiber.c`, `tools/test_movie_extractor.c`) can also be compiled and run with `clang` in UCRT64 against their corresponding `runtime/` modules.
+Standalone host C unit tests can be run together via `bash tools/run_c_tests.sh` (`tools/test_beta5_p0.c`, `tools/test_tegra_layout.c`, `tools/test_am_applet.c`, `tools/test_m4b_60fps.c`, `tools/test_m4a_scale.c`, `tools/test_m3a_interval.c`, `tools/test_fiber.c`, `tools/test_movie_extractor.c`) in MSYS2 UCRT64 against their corresponding `runtime/` modules.
 
 ---
 

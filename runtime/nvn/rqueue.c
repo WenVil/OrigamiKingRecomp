@@ -35,8 +35,8 @@ __thread uint64_t g_rq_lock_ns;
 __thread uint64_t g_present_ns, g_hooks_ns;  // (the backends' backend_present)
 extern __thread uint64_t g_blocked_ns;  // kernel.c: idle time of the presenting thread (frame pacing)
 
-enum { IT_EXEC, IT_PRESENT, IT_DESTROY, IT_UPLOAD, IT_FLUSH, IT_LOADING };
-static const char *const kind_name[] = {"exec", "present", "destroy", "upload", "flush", "loading"};
+enum { IT_EXEC, IT_PRESENT, IT_DESTROY, IT_UPLOAD, IT_FLUSH, IT_LOADING, IT_DESTROY_POOL, IT_COUNT };
+static const char *const kind_name[IT_COUNT] = {"exec", "present", "destroy", "upload", "flush", "loading", "destroy-pool"};
 typedef struct {
     int kind;
     uint64_t handle;  // EXEC
@@ -198,12 +198,12 @@ static void wait_until(pthread_cond_t *cv, bool (*ready)(uint64_t), uint64_t arg
     if (noted) rq_watch(NULL, 0);
 }
 
-static bool has_room(uint64_t a) { (void)a; return q_enq - q_done < RQ_CAP; }
-static bool no_present(uint64_t a) { (void)a; return presents_pending == 0; }
-static bool all_done(uint64_t a) { (void)a; return q_done == q_enq; }
+static bool has_room(uint64_t a) { (void)a; return q_enq - q_done < RQ_CAP || atomic_load(&stopping) || atomic_load(&parked); }
+static bool no_present(uint64_t a) { (void)a; return presents_pending == 0 || atomic_load(&stopping) || atomic_load(&parked); }
+static bool all_done(uint64_t a) { (void)a; return q_done == q_enq || atomic_load(&parked); }
 // (each waiter its own item: with one shared target, a waiter for a later item let one for an earlier item go on
 // before its list was translated, and the other way round)
-static bool item_done(uint64_t q) { return q_done >= q; }
+static bool item_done(uint64_t q) { return q_done >= q || atomic_load(&parked); }
 static bool has_work(uint64_t a) { (void)a; return q_done < q_enq || atomic_load(&stopping); }
 
 static void lock_timed(void) {  // (LARECOMP_LOG_PACE: the game thread's time waiting for this lock)
@@ -217,11 +217,14 @@ static void lock_timed(void) {  // (LARECOMP_LOG_PACE: the game thread's time wa
 // (a texture destruction, a movie frame, a present) can take the number they were given.
 static uint64_t enqueue(const Item *it, const uint64_t *fences, int nfences) {
     lock_timed();
+    if (atomic_load(&stopping)) { pthread_mutex_unlock(&lock); return 0; }
     uint64_t t0 = 0;
     if (!has_room(0)) { t0 = plat_now_ns(); wait_until(&cv_done, has_room, 0, false, "queue full"); }
+    if (atomic_load(&stopping)) { pthread_mutex_unlock(&lock); return 0; }
     if (it->kind == IT_PRESENT) {
         if (!t0) t0 = plat_now_ns();
         wait_until(&cv_done, no_present, 0, true, "present (the previous one to finish)");
+        if (atomic_load(&stopping)) { pthread_mutex_unlock(&lock); return 0; }
         presents_pending++;
         last_present_q = q_enq + 1;
     }
@@ -269,6 +272,11 @@ static void *run(void *arg) {
         case IT_EXEC: backend_execute(it.handle); break;
         case IT_PRESENT: backend_present_now(it.tex, it.frame); break;
         case IT_DESTROY: { extern void nvn_texture_destroy(NvnTexture *t); nvn_texture_destroy(it.tex); break; }
+        case IT_DESTROY_POOL: {
+            extern void nvn_desc_pool_destroy(NvnDescPool *d, bool is_sampler);
+            nvn_desc_pool_destroy((NvnDescPool *)(uintptr_t)it.handle, it.up_kind != 0);
+            break;
+        }
         case IT_UPLOAD: backend_upload_now(it.tex, it.up_kind, it.data, it.w, it.h, it.stride, it.uv_off); break;
         case IT_FLUSH: { extern void renderer_flush(void); renderer_flush(); break; }
         case IT_LOADING: {
@@ -283,11 +291,11 @@ static void *run(void *arg) {
         uint64_t gs = renderer_issued_seq(), c1 = plat_thread_cpu_ns();  // (its last submission; renderer_wait_seq waits for it)
         atomic_store_explicit(&render_cpu_ns, c1, memory_order_relaxed);  // (LARECOMP_LOG_PACE: pace.c)
         if (stats) {
-            static uint64_t n[6], wall[6], cpu[6], items;
-            int k = it.kind % 6;
+            static uint64_t n[IT_COUNT], wall[IT_COUNT], cpu[IT_COUNT], items;
+            int k = it.kind >= 0 && it.kind < IT_COUNT ? it.kind : 0;
             n[k]++, wall[k] += plat_now_ns() - w0, cpu[k] += c1 - c0;
             if (++items % 1200 == 0) {
-                for (int i = 0; i < 6; i++)
+                for (int i = 0; i < IT_COUNT; i++)
                     if (n[i]) LOG("[rq] render thread %s items: %llu, avg %.3f ms wall, %.3f ms CPU\n", kind_name[i],
                                   (unsigned long long)n[i], wall[i] / 1e6 / n[i], cpu[i] / 1e6 / n[i]);
                 memset(n, 0, sizeof n), memset(wall, 0, sizeof wall), memset(cpu, 0, sizeof cpu);
@@ -378,6 +386,11 @@ void rq_destroy_texture(NvnTexture *t) {
     enqueue(&it, NULL, 0);
 }
 
+void rq_destroy_desc_pool(NvnDescPool *d, bool is_sampler) {
+    Item it = {.kind = IT_DESTROY_POOL, .handle = (uint64_t)(uintptr_t)d, .up_kind = is_sampler ? 1 : 0};
+    enqueue(&it, NULL, 0);
+}
+
 void rq_upload(NvnTexture *t, int kind, void *data, uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
     Item it = {.kind = IT_UPLOAD, .tex = t, .up_kind = kind, .data = data, .w = w, .h = h, .stride = stride, .uv_off = uv_off};
     enqueue(&it, NULL, 0);
@@ -465,8 +478,9 @@ void rq_stop(void) {
 }
 
 void rq_flush(void) {
+    if (atomic_load(&stopping)) return;
     Item it = {.kind = IT_FLUSH};
-    enqueue(&it, NULL, 0);
+    if (!enqueue(&it, NULL, 0)) return;
     rq_drain();
 }
 
@@ -497,7 +511,7 @@ static void hang_state(const char *pfx) {
     LOG("%s render thread %s; queued %llu, done %llu, running %llu%s%s (for %llu ms), presents pending %d, "
         "presents done %llu, game frames %llu, backend submissions %llu%s\n", pfx,
         atomic_load(&on) > 0 ? "on" : "off", (unsigned long long)enq, (unsigned long long)done, (unsigned long long)cur,
-        cur ? " " : "", cur ? kind_name[kind_of[cur % RQ_HIST] % 5] : "",
+        cur ? " " : "", cur ? kind_name[kind_of[cur % RQ_HIST] % IT_COUNT] : "",
         cur && cs < now ? (unsigned long long)((now - cs) / 1000000) : 0ull, pp,
         (unsigned long long)atomic_load(&presents_done), (unsigned long long)renderer_present_count(),
         (unsigned long long)renderer_submit_seq(), locked ? "" : " (queue lock held 100+ ms: read without it)");
@@ -506,7 +520,7 @@ static void hang_state(const char *pfx) {
         int n = 0;
         uint64_t from = enq > 24 ? enq - 23 : 1;
         for (uint64_t q = from; q <= enq && n < (int)sizeof b - 32; q++)
-            n += snprintf(b + n, sizeof b - (size_t)n, " %llu:%s", (unsigned long long)q, kind_name[kind_of[q % RQ_HIST] % 5]);
+            n += snprintf(b + n, sizeof b - (size_t)n, " %llu:%s", (unsigned long long)q, kind_name[kind_of[q % RQ_HIST] % IT_COUNT]);
         LOG("%s render queue, last items:%s\n", pfx, b);
     }
     int nw = atomic_load(&nwatch);

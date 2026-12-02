@@ -9,6 +9,7 @@
 #include "rqueue.h"
 
 void renderer_sync(void);
+void nvn_texture_destroy(NvnTexture *t);
 
 static uint64_t next_debug_id = 1;
 
@@ -260,14 +261,179 @@ NVN(nvnMemoryPoolBuilderGetFlags) { RET(G(uint32_t, A(0), 8)); }
 NVN(nvnMemoryPoolBuilderGetMemory) { RET(G(uint64_t, A(0), 0x10)); }
 NVN(nvnMemoryPoolBuilderGetSize) { RET(G(uint64_t, A(0), 0x18)); }
 
-static NvnPool pools[256];
-static int npools;
+typedef struct {
+    uint64_t guest;
+    NvnPool *host;
+    uint64_t storage, size;
+    uint32_t flags;
+} MemPoolRec;
+static MemPoolRec *g_mempools;
+static int g_nmempools, g_cap_mempools;
+static pthread_mutex_t g_mempool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    uint64_t guest;  // 0 = empty, 1 = tombstone, else guest NVNtexture* address
+    NvnTexture *tex;
+} TexRegEnt;
+static TexRegEnt *g_tex_reg;
+static int g_tex_reg_cap, g_tex_reg_live, g_tex_reg_used;
+static pthread_mutex_t g_tex_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint64_t tex_reg_hash(uint64_t guest) {
+    uint64_t h = guest * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+
+static void tex_reg_rehash_locked(int new_cap) {
+    TexRegEnt *nt = calloc((size_t)new_cap, sizeof *nt);
+    if (!nt) return;
+    int mask = new_cap - 1;
+    int live = 0;
+    for (int i = 0; i < g_tex_reg_cap; i++) {
+        if (g_tex_reg[i].guest > 1 && g_tex_reg[i].tex) {
+            uint32_t s = (uint32_t)tex_reg_hash(g_tex_reg[i].guest) & (uint32_t)mask;
+            while (nt[s].guest) s = (s + 1u) & (uint32_t)mask;
+            nt[s] = g_tex_reg[i];
+            live++;
+        }
+    }
+    free(g_tex_reg);
+    g_tex_reg = nt;
+    g_tex_reg_cap = new_cap;
+    g_tex_reg_live = g_tex_reg_used = live;
+}
+
+static NvnTexture *tex_reg_replace_locked(uint64_t guest, NvnTexture *new_t) {
+    if (!g_tex_reg_cap) tex_reg_rehash_locked(4096);
+    else if ((g_tex_reg_used + 1) * 10 >= g_tex_reg_cap * 7)
+        tex_reg_rehash_locked(g_tex_reg_live * 2 >= g_tex_reg_cap ? g_tex_reg_cap * 2 : g_tex_reg_cap);
+    uint32_t mask = (uint32_t)(g_tex_reg_cap - 1);
+    uint32_t s = (uint32_t)tex_reg_hash(guest) & mask;
+    int first_tomb = -1;
+    for (int probe = 0; probe < g_tex_reg_cap; probe++, s = (s + 1u) & mask) {
+        uint64_t k = g_tex_reg[s].guest;
+        if (k == guest) {
+            NvnTexture *old = g_tex_reg[s].tex;
+            g_tex_reg[s].tex = new_t;
+            return old;
+        }
+        if (k == 1 && first_tomb < 0) first_tomb = (int)s;
+        if (k == 0) {
+            int dst = first_tomb >= 0 ? first_tomb : (int)s;
+            if (g_tex_reg[dst].guest == 0) g_tex_reg_used++;
+            g_tex_reg[dst].guest = guest;
+            g_tex_reg[dst].tex = new_t;
+            g_tex_reg_live++;
+            return NULL;
+        }
+    }
+    if (first_tomb >= 0) {
+        g_tex_reg[first_tomb].guest = guest;
+        g_tex_reg[first_tomb].tex = new_t;
+        g_tex_reg_live++;
+    }
+    return NULL;
+}
+
+static NvnTexture *tex_reg_remove_guest_locked(uint64_t guest) {
+    if (!g_tex_reg_cap || guest <= 1) return NULL;
+    uint32_t mask = (uint32_t)(g_tex_reg_cap - 1);
+    uint32_t s = (uint32_t)tex_reg_hash(guest) & mask;
+    for (int probe = 0; probe < g_tex_reg_cap; probe++, s = (s + 1u) & mask) {
+        uint64_t k = g_tex_reg[s].guest;
+        if (k == 0) return NULL;
+        if (k == guest) {
+            NvnTexture *t = g_tex_reg[s].tex;
+            g_tex_reg[s].guest = 1;
+            g_tex_reg[s].tex = NULL;
+            if (g_tex_reg_live > 0) g_tex_reg_live--;
+            return t;
+        }
+    }
+    return NULL;
+}
+
+static void tex_reg_detach_pool_locked(NvnPool *pool, NvnTexture ***out_list, int *out_n) {
+    *out_list = NULL;
+    *out_n = 0;
+    if (!pool || !g_tex_reg_cap) return;
+    int cap = 0;
+    for (int i = 0; i < g_tex_reg_cap; i++) {
+        if (g_tex_reg[i].guest > 1 && g_tex_reg[i].tex && g_tex_reg[i].tex->pool == pool) {
+            NvnTexture *t = g_tex_reg[i].tex;
+            t->pool = NULL;
+            g_tex_reg[i].guest = 1;
+            g_tex_reg[i].tex = NULL;
+            if (g_tex_reg_live > 0) g_tex_reg_live--;
+            if (*out_n == cap) {
+                cap = cap ? cap * 2 : 32;
+                NvnTexture **nl = realloc(*out_list, (size_t)cap * sizeof *nl);
+                if (!nl) break;
+                *out_list = nl;
+            }
+            (*out_list)[(*out_n)++] = t;
+        }
+    }
+}
+
+static void mempool_remove_locked(NvnPool *p) {
+    for (int i = g_nmempools - 1; i >= 0; i--) {
+        if (g_mempools[i].host == p) {
+            memmove(&g_mempools[i], &g_mempools[i + 1], (size_t)(g_nmempools - 1 - i) * sizeof g_mempools[0]);
+            g_nmempools--;
+            break;
+        }
+    }
+}
+
+static void destroy_textures_batch(NvnTexture **list, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!list[i]) continue;
+        if (rq_on()) rq_destroy_texture(list[i]);
+        else nvn_texture_destroy(list[i]);
+    }
+}
+
 NVN(nvnMemoryPoolInitialize) {
+    uint64_t guest = A(0);
     NvnPool *p = calloc(1, sizeof *p);
     p->storage = G(uint64_t, A(1), 0x10);
     p->size = G(uint64_t, A(1), 0x18);
     p->flags = G(uint32_t, A(1), 8);
-    SET_HOST(A(0), p);
+
+    // Host-side registry overwrite protection: never read potentially uninitialized guest A(0).
+    NvnPool *old_p = NULL;
+    pthread_mutex_lock(&g_mempool_lock);
+    for (int i = g_nmempools - 1; i >= 0; i--) {
+        if (g_mempools[i].guest == guest) {
+            old_p = g_mempools[i].host;
+            memmove(&g_mempools[i], &g_mempools[i + 1], (size_t)(g_nmempools - 1 - i) * sizeof g_mempools[0]);
+            g_nmempools--;
+            break;
+        }
+    }
+    if (g_nmempools == g_cap_mempools) {
+        int ncap = g_cap_mempools ? g_cap_mempools * 2 : 256;
+        MemPoolRec *np = realloc(g_mempools, (size_t)ncap * sizeof *np);
+        if (np) { g_mempools = np; g_cap_mempools = ncap; }
+    }
+    if (g_nmempools < g_cap_mempools) {
+        g_mempools[g_nmempools++] = (MemPoolRec){guest, p, p->storage, p->size, p->flags};
+    }
+    pthread_mutex_unlock(&g_mempool_lock);
+
+    if (old_p) {
+        NvnTexture **orphans = NULL;
+        int norphans = 0;
+        pthread_mutex_lock(&g_tex_reg_lock);
+        tex_reg_detach_pool_locked(old_p, &orphans, &norphans);
+        pthread_mutex_unlock(&g_tex_reg_lock);
+        destroy_textures_batch(orphans, norphans);
+        free(orphans);
+        free(old_p);
+    }
+
+    SET_HOST(guest, p);
     static int logged_pools = 0, logged_unaligned = 0;
     if ((p->storage & 0xffffull) != 0) {
         if (logged_unaligned < 10) {
@@ -282,17 +448,41 @@ NVN(nvnMemoryPoolInitialize) {
             (unsigned long long)p->storage, (unsigned long long)p->size);
     }
     if (getenv("LARECOMP_LOG_BINDS")) LOG("[pool] %llx + %llu KB flags %#x\n", (unsigned long long)p->storage, (unsigned long long)(p->size >> 10), p->flags);
-    if (npools < 256) pools[npools++] = *p;  // (debug: nvn_pool_flags_at)
     RET(1);
 }
 // (debug) the flags of the pool holding a guest address (-1: none): CPU_NO_ACCESS 1, CPU_UNCACHED 2, CPU_CACHED 4,
 // GPU_NO_ACCESS 8, GPU_UNCACHED 0x10, GPU_CACHED 0x20, SHADER_CODE 0x40, COMPRESSIBLE 0x80, PHYSICAL 0x100, VIRTUAL 0x200
 int nvn_pool_flags_at(uint64_t addr) {
-    for (int i = npools - 1; i >= 0; i--)
-        if (addr >= pools[i].storage && addr < pools[i].storage + pools[i].size) return (int)pools[i].flags;
-    return -1;
+    int flags = -1;
+    pthread_mutex_lock(&g_mempool_lock);
+    for (int i = g_nmempools - 1; i >= 0; i--) {
+        if (addr >= g_mempools[i].storage && addr < g_mempools[i].storage + g_mempools[i].size) {
+            flags = (int)g_mempools[i].flags;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mempool_lock);
+    return flags;
 }
-NVN(nvnMemoryPoolFinalize) { free(HOST(NvnPool, A(0))); SET_HOST(A(0), 0); }
+NVN(nvnMemoryPoolFinalize) {
+    uint64_t guest = A(0);
+    if (!guest) return;
+    NvnPool *p = HOST(NvnPool, guest);
+    SET_HOST(guest, 0);
+    if (!p) return;
+    pthread_mutex_lock(&g_mempool_lock);
+    mempool_remove_locked(p);
+    pthread_mutex_unlock(&g_mempool_lock);
+
+    NvnTexture **orphans = NULL;
+    int norphans = 0;
+    pthread_mutex_lock(&g_tex_reg_lock);
+    tex_reg_detach_pool_locked(p, &orphans, &norphans);
+    pthread_mutex_unlock(&g_tex_reg_lock);
+    destroy_textures_batch(orphans, norphans);
+    free(orphans);
+    free(p);
+}
 NVN(nvnMemoryPoolSetDebugLabel) { (void)c; }
 NVN(nvnMemoryPoolMap) { RET(HOST(NvnPool, A(0))->storage); }
 NVN(nvnMemoryPoolGetBufferAddress) { RET(HOST(NvnPool, A(0))->storage); }  // GPU address == CPU address
@@ -412,13 +602,13 @@ static void builder_layout(uint64_t b, TexLayout *t) {
     if (!t->layers) t->layers = 1;
     t->levels = G(uint32_t, b, 0x1C) ? G(uint32_t, b, 0x1C) : 1;
     tegra_layout_init(t);
-    // Packaged textures (BNTX) were swizzled offline with their own block height, which can differ
-    // from the driver default: NVNpackagedTextureLayout's low word is log2(GOBs per block).
+    // Packaged textures (BNTX) were swizzled offline with their own block height and (for 3D) block depth:
+    // NVNpackagedTextureLayout's byte 0 encodes bh in the low nibble and bd in the high nibble.
     uint64_t pl = G(uint64_t, b, 0x50);
-    if (pl && (uint32_t)pl <= 5) t->block_height_log2 = (uint32_t)pl;
+    tegra_layout_apply_packaged(t, pl);
     if (pl && getenv("LARECOMP_LOG_PACKAGED")) {
         static int n;
-        if (n++ < 4000) LOG("[nvn] packaged layout %016llx fmt %#x %ux%u lv %u -> default bh %u\n", pl, G(uint32_t, b, 0x20), t->width, t->height, t->levels, t->block_height_log2);
+        if (n++ < 4000) LOG("[nvn] packaged layout %016llx fmt %#x %ux%ux%u lv %u -> bh %u bd %u\n", pl, G(uint32_t, b, 0x20), t->width, t->height, t->depth, t->levels, t->block_height_log2, t->block_depth_log2);
     }
 }
 
@@ -459,11 +649,21 @@ static NvnTexture *texture_from_builder(uint64_t b) {
 }
 
 NVN(nvnTextureInitialize) {
+    uint64_t guest = A(0);
     NvnTexture *t = texture_from_builder(A(1));
+    t->guest = guest;
     if (t->flags & 2)
         LOG("[nvn] video texture %p: %ux%u fmt %#x flags %#x target %u addr %llx stride %llu\n", t, t->width, t->height,
             t->format, t->flags, t->target, t->addr, t->stride);
-    SET_HOST(A(0), t);
+    // Safety: look up old texture strictly in host registry by guest address (never read uninitialized guest struct).
+    pthread_mutex_lock(&g_tex_reg_lock);
+    NvnTexture *old = guest > 1 ? tex_reg_replace_locked(guest, t) : NULL;
+    pthread_mutex_unlock(&g_tex_reg_lock);
+    SET_HOST(guest, t);
+    if (old) {
+        if (rq_on()) rq_destroy_texture(old);
+        else nvn_texture_destroy(old);
+    }
     RET(1);
 }
 static void pool_entries_forget(NvnTexture *t);
@@ -478,12 +678,16 @@ void nvn_texture_destroy(NvnTexture *t) {
     free(t);
 }
 NVN(nvnTextureFinalize) {
-    NvnTexture *t = HOST(NvnTexture, A(0));
+    uint64_t guest = A(0);
+    if (!guest) return;
+    pthread_mutex_lock(&g_tex_reg_lock);
+    NvnTexture *t = tex_reg_remove_guest_locked(guest);
+    pthread_mutex_unlock(&g_tex_reg_lock);
+    SET_HOST(guest, 0);
     if (t) {
         if (rq_on()) rq_destroy_texture(t);  // after the queued lists that refer to it
         else nvn_texture_destroy(t);
     }
-    SET_HOST(A(0), 0);
 }
 NVN(nvnTextureSetDebugLabel) {
     NvnTexture *t = HOST(NvnTexture, A(0));
@@ -618,28 +822,94 @@ NvnDescPool *g_texture_pools[64], *g_sampler_pools[64];
 // the translation take no lock: the game doesn't change a slot that queued work still uses before its fence, as on
 // the Switch, and the emptying runs on the translating thread itself.)
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
-RT_ON_RESET(desc_pools_reset) { memset(g_texture_pools, 0, sizeof g_texture_pools); memset(g_sampler_pools, 0, sizeof g_sampler_pools); }
+RT_ON_RESET(desc_pools_reset) {
+    pthread_mutex_lock(&g_pool_lock);
+    for (int i = 0; i < 64; i++) {
+        if (g_texture_pools[i]) { free(g_texture_pools[i]->entries); free(g_texture_pools[i]); g_texture_pools[i] = NULL; }
+        if (g_sampler_pools[i]) { free(g_sampler_pools[i]->entries); free(g_sampler_pools[i]); g_sampler_pools[i] = NULL; }
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+    pthread_mutex_lock(&g_tex_reg_lock);
+    for (int i = 0; i < g_tex_reg_cap; i++) {
+        if (g_tex_reg[i].guest > 1 && g_tex_reg[i].tex) free(g_tex_reg[i].tex);
+    }
+    free(g_tex_reg);
+    g_tex_reg = NULL;
+    g_tex_reg_cap = g_tex_reg_live = g_tex_reg_used = 0;
+    pthread_mutex_unlock(&g_tex_reg_lock);
+    pthread_mutex_lock(&g_mempool_lock);
+    for (int i = 0; i < g_nmempools; i++) free(g_mempools[i].host);
+    g_nmempools = 0;
+    pthread_mutex_unlock(&g_mempool_lock);
+}
 
-static NvnDescPool *desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, size_t entry, NvnDescPool **reg) {
+void nvn_desc_pool_destroy(NvnDescPool *d, bool is_sampler) {
+    if (!d) return;
+    NvnDescPool **reg = is_sampler ? g_sampler_pools : g_texture_pools;
+    pthread_mutex_lock(&g_pool_lock);
+    for (int i = 0; i < 64; i++) {
+        if (reg[i] == d) reg[i] = NULL;
+    }
+    if (!is_sampler && d->entries) {
+        NvnTexEntry *ents = (NvnTexEntry *)d->entries;
+        for (int i = 0; i < d->count; i++) {
+            if (ents[i].tex && ents[i].tex->pool_refs) ents[i].tex->pool_refs--;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+    free(d->entries);
+    free(d);
+}
+
+static NvnDescPool *desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, size_t entry, NvnDescPool **reg, bool is_sampler) {
     NvnDescPool *d = calloc(1, sizeof *d);
+    d->guest = guest;
     d->addr = HOST(NvnPool, pool)->storage + off;
     d->count = count;
-    d->entries = calloc(count, entry);
+    d->entries = calloc((size_t)count, entry);
+    NvnDescPool *old = NULL;
+    pthread_mutex_lock(&g_pool_lock);  // (pool_entries_forget walks the registry)
+    for (int i = 0; i < 64; i++) {
+        if (reg[i] && reg[i]->guest == guest) {
+            old = reg[i];
+            reg[i] = d;
+            break;
+        }
+    }
+    if (!old) {
+        int slot = -1;
+        for (int i = 0; i < 64; i++) if (!reg[i]) { slot = i; break; }
+        if (slot >= 0) reg[slot] = d;
+        else {
+            static int full_warned;
+            if (!full_warned++) LOG("[nvn] descriptor pool registry full (64)\n");
+        }
+    }
+    pthread_mutex_unlock(&g_pool_lock);
+    if (old) {
+        if (rq_on()) rq_destroy_desc_pool(old, is_sampler);
+        else nvn_desc_pool_destroy(old, is_sampler);
+    }
     SET_HOST(guest, d);
     G(uint64_t, guest, 8) = pool;
     G(uint64_t, guest, 16) = off;
     G(uint32_t, guest, 24) = (uint32_t)count;
-    pthread_mutex_lock(&g_pool_lock);  // (pool_entries_forget walks the registry)
-    for (int i = 0; i < 64; i++) if (!reg[i]) { reg[i] = d; break; }
-    pthread_mutex_unlock(&g_pool_lock);
     return d;
 }
 
 NVN(nvnTexturePoolInitialize) {
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), g_texture_pools);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), g_texture_pools, false);
     RET(1);
 }
-NVN(nvnTexturePoolFinalize) { (void)c; }
+NVN(nvnTexturePoolFinalize) {
+    uint64_t guest = A(0);
+    if (!guest) return;
+    NvnDescPool *d = HOST(NvnDescPool, guest);
+    SET_HOST(guest, 0);
+    if (!d) return;
+    if (rq_on()) rq_destroy_desc_pool(d, false);
+    else nvn_desc_pool_destroy(d, false);
+}
 NVN(nvnTexturePoolSetDebugLabel) { (void)c; }
 NVN(nvnTexturePoolGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
 NVN(nvnTexturePoolGetMemoryOffset) { RET(G(uint64_t, A(0), 16)); }
@@ -700,10 +970,18 @@ NVN(nvnTexturePoolRegisterTexture) { register_texture(c); }
 NVN(nvnTexturePoolRegisterImage) { register_texture(c); }
 
 NVN(nvnSamplerPoolInitialize) {
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools, true);
     RET(1);
 }
-NVN(nvnSamplerPoolFinalize) { (void)c; }
+NVN(nvnSamplerPoolFinalize) {
+    uint64_t guest = A(0);
+    if (!guest) return;
+    NvnDescPool *d = HOST(NvnDescPool, guest);
+    SET_HOST(guest, 0);
+    if (!d) return;
+    if (rq_on()) rq_destroy_desc_pool(d, true);
+    else nvn_desc_pool_destroy(d, true);
+}
 NVN(nvnSamplerPoolSetDebugLabel) { (void)c; }
 NVN(nvnSamplerPoolGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
 NVN(nvnSamplerPoolGetMemoryOffset) { RET(G(uint64_t, A(0), 16)); }

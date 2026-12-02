@@ -26,6 +26,19 @@ void tegra_layout_init(TexLayout *t) {
     t->block_depth_log2 = t->depth > 1 ? block_depth_for(t->depth) : 0;
 }
 
+// BNTX / NVNpackagedTextureLayout[0] encodes bh in the low nibble and bd in the high nibble; apply after
+// tegra_layout_init() so offline values like pl=0x20/0x30/0x40 (even bh=0 or bd=2/3) are not overwritten by defaults.
+// Note: packaged_layout == 0 means no packaged layout was supplied (keep defaults), whereas 0x0001000700000000
+// is an active BNTX header with byte 0 == 0x00 (explicitly specifying bh=0, e.g. 40px-tall HUD textures).
+void tegra_layout_apply_packaged(TexLayout *t, uint64_t packaged_layout) {
+    if (!packaged_layout) return;
+    uint8_t pl0 = (uint8_t)(packaged_layout & 0xFFu);
+    uint32_t bh = pl0 & 0xFu;
+    uint32_t bd = (pl0 >> 4) & 0xFu;
+    if (bh <= 5) t->block_height_log2 = bh;
+    if (t->depth > 1 && bd <= 4) t->block_depth_log2 = bd;
+}
+
 // Block height shrinks with the level so a block never exceeds the level height.
 static uint32_t level_block_height(uint32_t bh_log2, uint32_t hb) {
     while (bh_log2 > 0 && (8u << (bh_log2 - 1)) >= hb) bh_log2--;
@@ -71,8 +84,7 @@ uint64_t tegra_layer_size(const TexLayout *t) {
     for (uint32_t i = 0; i < t->levels; i++) size += level_size(t, i, NULL);
     if (t->layers > 1) {
         // layers are aligned to the level-0 block size
-        uint32_t bh = t->block_height_log2;
-        size = align_up(size, 512ull << bh);
+        size = align_up(size, 512ull << (t->block_height_log2 + t->block_depth_log2));
     }
     return size;
 }

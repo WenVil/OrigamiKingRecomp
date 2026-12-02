@@ -252,29 +252,38 @@ static void pick_device(void) {
 }
 
 static bool g_fault_ext;
-// After VK_ERROR_DEVICE_LOST: what the driver says faulted (VK_EXT_device_fault), into the log.
+// After VK_ERROR_DEVICE_LOST: dump recent GPU ops + fault address identification + VK_EXT_device_fault details.
 void vk_device_fault_report(void) {
-    static int once;
-    if (once++ || !g_fault_ext) return;
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&once)) return;
+    vk_devlost_dump();
+    if (!g_fault_ext || !g_vk.dev) return;
     PFN_vkGetDeviceFaultInfoEXT get = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetDeviceFaultInfoEXT");
     if (!get) return;
     VkDeviceFaultCountsEXT c = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
-    if (get(g_vk.dev, &c, NULL) != VK_SUCCESS) { LOG("[vk] device fault: no info\n"); return; }
-    VkDeviceFaultAddressInfoEXT addr[16];
-    VkDeviceFaultVendorInfoEXT vend[16];
+    VkResult cr = get(g_vk.dev, &c, NULL);
+    if (cr != VK_SUCCESS && cr != VK_INCOMPLETE) { LOG("[vk] device fault: no info (res=%d)\n", (int)cr); return; }
+    VkDeviceFaultAddressInfoEXT addr[16] = {0};
+    VkDeviceFaultVendorInfoEXT vend[16] = {0};
     if (c.addressInfoCount > 16) c.addressInfoCount = 16;
     if (c.vendorInfoCount > 16) c.vendorInfoCount = 16;
-    c.vendorBinarySize = 0;
+    c.vendorBinarySize = 0;  // omit opaque vendor binary so vkGetDeviceFaultInfoEXT may return VK_INCOMPLETE for it
     VkDeviceFaultInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, .pAddressInfos = addr, .pVendorInfos = vend};
-    if (get(g_vk.dev, &c, &info) != VK_SUCCESS && 0) return;
+    VkResult fr = get(g_vk.dev, &c, &info);
+    if (fr != VK_SUCCESS && fr != VK_INCOMPLETE) { LOG("[vk] device fault: get failed (res=%d)\n", (int)fr); return; }
+    info.description[sizeof info.description - 1] = '\0';
     LOG("[vk] device fault: %s\n", info.description);
     static const char *const kind[] = {"none", "read invalid", "write invalid", "execute invalid", "ip unknown", "ip invalid", "ip valid"};
-    for (uint32_t i = 0; i < c.addressInfoCount; i++)
+    for (uint32_t i = 0; i < c.addressInfoCount; i++) {
         LOG("[vk]   address %s %#llx (precision %#llx)\n", addr[i].addressType < 7 ? kind[addr[i].addressType] : "?",
             (unsigned long long)addr[i].reportedAddress, (unsigned long long)addr[i].addressPrecision);
-    for (uint32_t i = 0; i < c.vendorInfoCount; i++)
+        vk_fault_identify_addr(addr[i].reportedAddress, addr[i].addressPrecision);
+    }
+    for (uint32_t i = 0; i < c.vendorInfoCount; i++) {
+        vend[i].description[sizeof vend[i].description - 1] = '\0';
         LOG("[vk]   vendor: %s (code %#llx data %#llx)\n", vend[i].description, (unsigned long long)vend[i].vendorFaultCode,
             (unsigned long long)vend[i].vendorFaultData);
+    }
 }
 
 // Each memory heap: its size, the driver's budget for this process (smaller when other programs hold that memory),

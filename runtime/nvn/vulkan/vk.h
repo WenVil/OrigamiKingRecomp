@@ -19,6 +19,8 @@
 #include "../nvn.h"
 #include "../maxwell/shader.h"
 
+void vk_devlost_dump(void);
+void vk_fault_identify_addr(uint64_t gpu_addr, uint64_t precision);
 void vk_device_fault_report(void);
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
     FATAL("%s failed: %d (%s:%d)\n", #x, r_, __FILE__, __LINE__); } } while (0)

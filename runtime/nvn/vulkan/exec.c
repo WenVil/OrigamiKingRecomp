@@ -20,6 +20,8 @@
 #include "shaders.h"
 #include "vk.h"
 #include "record.h"
+#include "exec_p0.h"
+#include "../rqueue.h"
 #include "../renderer.h"
 #include "../pace.h"
 #include "../recolour.h"
@@ -92,7 +94,7 @@ typedef struct {
 static Sub subs[SUBS];
 static int cur_sub;
 static void ss_forget(void);
-static uint64_t submit_seq;  // last handed to the recorder (= submitted, with the recorder off)
+static _Atomic uint64_t submit_seq;  // last handed to the recorder (= submitted, with the recorder off)
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
 static int passes_in_sub;  // render passes in the submission being recorded (LARECOMP_CHUNK_PASSES, begin_pass)
@@ -181,9 +183,7 @@ static void cq_resolve_done(uint64_t done);
 void vk_wait_seq(uint64_t seq) {
     if (!seq) { wait_why = NULL; return; }
     if (seq > rec_submitted()) {  // not handed to the driver yet: the recorder first (a timeline value can't be waited for sooner)
-        pthread_mutex_lock(&seq_lock);
-        uint64_t issued = submit_seq;
-        pthread_mutex_unlock(&seq_lock);
+        uint64_t issued = atomic_load_explicit(&submit_seq, memory_order_acquire);
         if (seq > issued) {  // (not even queued: a caller's mistake - everything queued so far instead, logged)
             static int n;
             if (n++ < 5) LOG("[vk] wait for submission %llu, only %llu queued\n", (unsigned long long)seq, (unsigned long long)issued);
@@ -209,14 +209,13 @@ void vk_wait_seq(uint64_t seq) {
                               (unsigned long long)seq);
     else if (r == VK_SUCCESS) cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
     else {
-        extern void vk_devlost_dump(void);
         vk_devlost_dump();
         vk_device_fault_report();
         FATAL("vkWaitSemaphores: %d (device lost)\n", r);
     }
 }
 
-uint64_t vk_pending_seq(void) { return submit_seq + 1; }
+uint64_t vk_pending_seq(void) { return atomic_load_explicit(&submit_seq, memory_order_acquire) + 1; }
 
 // ---- the game's GPU timing counters (nvnCommandBufferReportCounter, two per frame)
 // The game times its GPU work with these and drops to 30 fps when frames look slow. They used to get the host clock
@@ -237,7 +236,7 @@ static int64_t cq_offset;  // host ns - GPU ns (the smallest seen)
 static uint64_t ns_to_gpu_ticks(uint64_t ns) { return (uint64_t)((unsigned __int128)ns * 384 / 625); }
 static bool cq_calibrated;
 static int counter_mode = -1;  // 0 cpu, 1 frozen, 2 gpu
-static uint64_t stat_counters_gpu;
+static _Atomic uint64_t stat_counters_gpu;
 
 static int vk_counter_mode(void) {
     if (counter_mode < 0) {
@@ -273,7 +272,7 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
                 q->out[k][1] = pace_end_counter(k ? q->out[k - 1] : NULL, q->out[k], gpu);
             }
         }
-        stat_counters_gpu += q->n;
+        atomic_fetch_add_explicit(&stat_counters_gpu, q->n, memory_order_relaxed);
     }
     q->n = 0;
 }
@@ -361,7 +360,8 @@ uint64_t vk_cum_wait_ns(void) { return __atomic_load_n(&cum_wait, __ATOMIC_RELAX
 
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
-    if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
+    uint64_t pend = vk_pending_seq();
+    if (s->seq != pend) {  // slot reused: its previous submission must be done
         wait_why = "ring slot";
         uint64_t tw = prof ? SDL_GetTicksNS() : 0;
         vk_wait_seq(s->seq);
@@ -377,7 +377,7 @@ static Sub *sub(void) {
         rec_reset_pools(cur_sub);  // (its sets went with the submission; the recorder resets in order)
         pthread_mutex_lock(&seq_lock);
         s->main_begun = s->upload_begun = false;
-        s->seq = submit_seq + 1;
+        s->seq = pend;
         pthread_mutex_unlock(&seq_lock);
     }
     return s;
@@ -458,8 +458,24 @@ static VkQueryPool gp_qp;
 static int gp_n;
 static char gp_label[512][112];
 static uint32_t gp_draws[512];
-// LARECOMP_VK_DEVLOST_TRACE=1: the last 64 GPU operations, dumped on device loss (with LARECOMP_SYNC_SUBMIT=1 the
-// dump ends with the command list that faulted).
+// Always-on lightweight binary ring of the last 64 GPU ops / unmap events (formatted only on device loss);
+// LARECOMP_VK_DEVLOST_TRACE=1/2 additionally logs full text lines / synchronous submits per pass & copy.
+enum { DL_OP_NONE = 0, DL_OP_SUBMIT, DL_OP_PASS, DL_OP_DRAW, DL_OP_DISPATCH, DL_OP_COPY, DL_OP_UNMAP };
+typedef struct {
+    uint8_t kind, flags;
+    uint16_t a, b;
+    uint32_t w, h;
+    uint64_t seq, h1, h2;
+} DlOp;
+static DlOp dl_ops[64];
+static _Atomic uint32_t dl_op_n;
+
+static inline void dl_op_push(uint8_t kind, uint8_t flags, uint16_t a, uint16_t b, uint32_t w, uint32_t h,
+                              uint64_t seq, uint64_t h1, uint64_t h2) {
+    uint32_t i = atomic_fetch_add_explicit(&dl_op_n, 1, memory_order_relaxed) & 63u;
+    dl_ops[i] = (DlOp){kind, flags, a, b, w, h, seq, h1, h2};
+}
+
 static char dl_ring[64][128];
 static unsigned dl_n;
 static int dl_on = -1;
@@ -472,11 +488,6 @@ static void dl_note(const char *fmt, ...) {
     va_end(ap);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
-void vk_devlost_dump(void) {
-    if (!dl_on) return;
-    LOG("[vk] last GPU operations before the device loss (oldest first):\n");
-    for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
-}
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     if (!g_gpuprof_frame || gp_n >= 511) return;
     if (!gp_qp) {
@@ -532,8 +543,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     if (s->ts) rec_CmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 3 + 1);
     rec_EndCommandBuffer(s->main);
     cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
+    uint64_t next_seq = atomic_load_explicit(&submit_seq, memory_order_relaxed) + 1;
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_vk.timeline,
-                                     .value = submit_seq + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+                                     .value = next_seq, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
                                     {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
                                      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
     VkSemaphoreSubmitInfo wt = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait,
@@ -541,10 +553,12 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)n, .pCommandBufferInfos = cbs,
                         .signalSemaphoreInfoCount = signal ? 2 : 1, .pSignalSemaphoreInfos = sig,
                         .waitSemaphoreInfoCount = wait ? 1 : 0, .pWaitSemaphoreInfos = &wt};
-    dl_note("submit %llu", (unsigned long long)submit_seq + 1);
-    rec_QueueSubmit2(&si, submit_seq + 1);  // (the recorder: in order with the commands; its vkQueueSubmit2 time is in RecStats)
+    dl_op_push(DL_OP_SUBMIT, (uint8_t)((s->main_begun ? 1 : 0) | (s->upload_begun ? 2 : 0) | (signal ? 4 : 0)),
+               0, 0, (uint32_t)stat_draws, (uint32_t)stat_dispatches, next_seq, 0, 0);
+    dl_note("submit %llu", (unsigned long long)next_seq);
+    rec_QueueSubmit2(&si, next_seq);  // (the recorder: in order with the commands; its vkQueueSubmit2 time is in RecStats)
     pthread_mutex_lock(&seq_lock);
-    submit_seq++;
+    atomic_store_explicit(&submit_seq, next_seq, memory_order_release);
     cur_sub = (cur_sub + 1) % SUBS;
     pthread_mutex_unlock(&seq_lock);
     passes_in_sub = 0;
@@ -566,7 +580,7 @@ static void overlap_clear(void) {  // (a full wait was made: everything queued s
 void renderer_flush(void) {
     renderer_submit();
     if (!wait_why) wait_why = "flush";
-    vk_wait_seq(submit_seq);
+    vk_wait_seq(atomic_load_explicit(&submit_seq, memory_order_acquire));
     overlap_clear();
 }
 
@@ -576,16 +590,11 @@ uint64_t renderer_submit_seq(void) { return rec_submitted(); }
 // The latest submission this backend queued (rqueue.c: an item's work ends with it; renderer_wait_seq waits for the
 // recorder to hand it to the driver, then for the GPU)
 uint64_t renderer_issued_seq(void) {
-    pthread_mutex_lock(&seq_lock);
-    uint64_t s = submit_seq;
-    pthread_mutex_unlock(&seq_lock);
-    return s;
+    return atomic_load_explicit(&submit_seq, memory_order_acquire);
 }
 
 void renderer_sync(void) {
-    pthread_mutex_lock(&seq_lock);
-    uint64_t s = submit_seq;
-    pthread_mutex_unlock(&seq_lock);
+    uint64_t s = atomic_load_explicit(&submit_seq, memory_order_acquire);
     wait_why = "QueueFinish / sync all";
     vk_wait_seq(s);
     overlap_clear();
@@ -612,19 +621,18 @@ static uint64_t overlap_defer(uint64_t seq, uint64_t done, uint64_t *deferred) {
 uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
     Sub *s = &subs[cur_sub];
+    uint64_t base = atomic_load_explicit(&submit_seq, memory_order_acquire);
     // A reused slot still has its old begun flags until sub() prepares it. An empty queue fence must refer to
     // the last submission, not a future value that submit's empty-work fast path will never signal.
-    bool pending = s->seq == submit_seq + 1 && (s->main_begun || s->upload_begun);
-    uint64_t q = submit_seq + (pending ? 1 : 0);
+    bool pending = s->seq == base + 1 && (s->main_begun || s->upload_begun);
+    uint64_t q = base + (pending ? 1 : 0);
     pthread_mutex_unlock(&seq_lock);
     return q;
 }
 
 void renderer_wait_seq(uint64_t seq) {
     if (!seq) return;
-    pthread_mutex_lock(&seq_lock);
-    uint64_t s = submit_seq;
-    pthread_mutex_unlock(&seq_lock);
+    uint64_t s = atomic_load_explicit(&submit_seq, memory_order_acquire);
     wait_why = seq > s ? "SyncWait (fence not submitted yet)" : "SyncWait";
     if (seq > s) seq = s;  // not queued yet (other thread): everything queued so far (vk_wait_seq: the recorder, then the GPU)
     if (overlap_on()) {  // (see deferred_seq) wait for the fence deferred last time, defer this one
@@ -787,7 +795,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
     if (pick < 0) {  // no memory for another chunk (a GTX 1060 with 6 GB: issue #45): wait for the work already submitted,
         // which frees the chunks only it used, and take one of those (the recording in progress keeps its own)
-        vk_wait_seq(submit_seq);
+        vk_wait_seq(atomic_load_explicit(&submit_seq, memory_order_acquire));
         done = vk_completed_seq();
         for (int i = 0; i < nchunks; i++)
             if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
@@ -812,7 +820,7 @@ VkSpan vk_readback(uint64_t size) {
     static uint8_t *ptr;
     static uint64_t cap;
     if (size > cap) {
-        if (buf) { vk_wait_seq(submit_seq); vmaDestroyBuffer(g_vk.vma, buf, mem); }
+        if (buf) { vk_wait_seq(atomic_load_explicit(&submit_seq, memory_order_acquire)); vmaDestroyBuffer(g_vk.vma, buf, mem); }
         cap = (size + (16 << 20) - 1) & ~((16ull << 20) - 1);
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = cap, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
@@ -1217,8 +1225,8 @@ const char *renderer_stats(void) {
             prof_scan_calls = prof_scan_bytes = prof_scan_skipped = 0;
         }
         snprintf(stats_text + n, sizeof stats_text - n, " | views created %llu | counters gpu %llu | pace %s, %llu frames over", (unsigned long long)prof_views_created,
-                 (unsigned long long)stat_counters_gpu, pace_is_slow() ? "30" : "60", (unsigned long long)pace_frames_over());
-        stat_counters_gpu = 0;
+                 (unsigned long long)atomic_exchange_explicit(&stat_counters_gpu, 0, memory_order_relaxed),
+                 pace_is_slow() ? "30" : "60", (unsigned long long)pace_frames_over());
         {
             extern uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns;
             n = strlen(stats_text);
@@ -1481,6 +1489,9 @@ static void begin_pass(void) {
     vk_full_barrier(cb);  // passes, copies and dispatches see each other's results
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
+        dl_op_push(DL_OP_PASS, 0, (uint16_t)st.rt.ncolor, (uint16_t)(st.rt.depth != NULL),
+                   t0n ? t0n->width : 0, t0n ? t0n->height : 0, vk_pending_seq(),
+                   t0n ? t0n->format : 0, (uint64_t)(uintptr_t)st.rt.depth);
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,
                 (void *)st.rt.depth);
     }
@@ -4127,7 +4138,8 @@ static uint32_t *gc_miss;    // GMiss, host-visible: per chunk, accesses that fo
 static VkDescriptorSetLayout gc_layout;
 static VkDescriptorSet gc_set;
 static uint64_t gc_set_seq;
-static uint32_t gc_gen, gc_set_gen;  // (gen: bumped when a chunk is imported; the set is rebuilt per submission and gen)
+static _Atomic uint32_t gc_gen = 1;  // (gen: bumped atomically on chunk/VImp add/remove; never 0)
+static uint32_t gc_set_gen;
 static int gc_scanned;                // chunks imported for a pointer found in a uniform buffer
 static uint8_t gc_remembered[GC_MAX]; // chunks shaders reached without a bind (a miss, a pointer): imported again after a reboot
                                       // and, through cache/gmem_chunks.txt, at the next start (a machine misses a chunk once)
@@ -4135,21 +4147,14 @@ static bool gc_file_loaded;
 static uint64_t gc_remembered_heap;   // the heap size the remembered chunks were imported at this boot (0: not yet)
 
 // Sparse VAMM host-imported spans (each inside ONE 16 MiB bucket [c0, c1) of ALIAS_BASE..ALIAS_BASE+ALIAS_SIZE).
-#define VIMP_MAX 1024
-static int vamm_copy_count;
-typedef struct {
-    uint64_t addr, size;
-    VkBuffer buf;
-    VkDeviceMemory mem;
-    uint64_t bda;
-    uint64_t last_seq;
-    uint32_t id;
-    void *mapped;
-    uint32_t copy_gen;
-} VImp;
+// VIMP_MAX and VImp live in exec_p0.h.
+static _Atomic int vamm_copy_count;
+static _Atomic int vamm_touch_inflight;
 static VImp vimp[VIMP_MAX];
 static int nvimp;
 static uint32_t vimp_next_id = 1;
+static VImpUnmapHist vimp_unmap_hist[VIMP_UNMAP_HIST];
+static uint32_t vimp_unmap_hist_n;
 static pthread_mutex_t vimp_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t gc_direct_bytes_size(uint64_t size) {
     uint64_t lim = g_vk.props.limits.maxStorageBufferRange;
@@ -4317,7 +4322,7 @@ static bool gc_import(int k) {
     gc[k].buf = buf; gc[k].mem = mem; gc[k].size = size;
     gc[k].addr = vkGetBufferDeviceAddress(g_vk.dev, &ai);
     gc_imported_bytes += size;
-    gc_gen++;
+    atomic_fetch_add_explicit(&gc_gen, 1, memory_order_release);
     return true;
 }
 
@@ -4426,7 +4431,9 @@ static void vamm_insert_imp(uint64_t lo, uint64_t hi, VkBuffer buf, VkDeviceMemo
                     memcpy((uint8_t *)mapped + (o0 - lo), (const uint8_t *)vimp[i].mapped + (o0 - vimp[i].addr),
                            (size_t)(o1 - o0));
             }
-            if (vimp[i].mapped) vamm_copy_count--;
+            if (vimp[i].mapped) atomic_fetch_sub_explicit(&vamm_copy_count, 1, memory_order_relaxed);
+            VImpUnmapHist *h = &vimp_unmap_hist[vimp_unmap_hist_n++ & (VIMP_UNMAP_HIST - 1u)];
+            *h = (VImpUnmapHist){vimp[i].addr, vimp[i].size, vimp[i].bda, vimp[i].last_seq, vimp[i].id, vimp[i].mapped != NULL};
             vk_defer_buffer(vimp[i].buf, vimp[i].mem);
             gc_imported_bytes -= vimp[i].size;
             gc_imported--;
@@ -4437,10 +4444,10 @@ static void vamm_insert_imp(uint64_t lo, uint64_t hi, VkBuffer buf, VkDeviceMemo
         uint32_t id = vimp_next_id++;
         if (!id) id = vimp_next_id++;
         vimp[nvimp++] = (VImp){lo, hi - lo, buf, mem, bda, vk_pending_seq(), id, mapped, copy_gen};
-        if (mapped) vamm_copy_count++;
+        if (mapped) atomic_fetch_add_explicit(&vamm_copy_count, 1, memory_order_relaxed);
         gc_imported++;
         gc_imported_bytes += (hi - lo);
-        gc_gen++;
+        atomic_fetch_add_explicit(&gc_gen, 1, memory_order_release);
     } else {
         static int full_warned;
         if (!full_warned++) LOG("[vk] VAMM import table full (%d)\n", VIMP_MAX);
@@ -4509,6 +4516,7 @@ static void vamm_touch(uint64_t a, uint64_t sz) {
     uint64_t end = sz ? (a > vhi - sz ? vhi : a + sz) : (a + 1);
     if (a < vlo) a = vlo;
     if (end <= a) return;
+    atomic_fetch_add_explicit(&vamm_touch_inflight, 1, memory_order_seq_cst);
     uint64_t align = g_vk.host_import_align >= 4096 ? g_vk.host_import_align : 4096;
     uint64_t c_lo = (a - vlo) >> gc_shift;
     uint64_t c_hi = (end - 1 - vlo) >> gc_shift;
@@ -4541,6 +4549,7 @@ static void vamm_touch(uint64_t a, uint64_t sz) {
             }
         }
     }
+    atomic_fetch_sub_explicit(&vamm_touch_inflight, 1, memory_order_release);
 }
 
 static bool vamm_covers(uint64_t a, uint64_t sz) {
@@ -4554,13 +4563,8 @@ static bool vamm_covers(uint64_t a, uint64_t sz) {
 
 static bool vamm_might_overlap(uint64_t addr, uint64_t size) {
     if (!vamm_mode || !size) return false;
-    uint64_t end = addr + size;
-    pthread_mutex_lock(&vimp_lock);
-    bool hit = false;
-    for (int i = 0; i < nvimp; i++)
-        if (vimp[i].addr < end && vimp[i].addr + vimp[i].size > addr) { hit = true; break; }
-    pthread_mutex_unlock(&vimp_lock);
-    return hit;
+    if (atomic_load_explicit(&vamm_touch_inflight, memory_order_seq_cst) > 0) return true;
+    return vimp_has_overlap(vimp, nvimp, &vimp_lock, addr, size);
 }
 
 #define VC_UNMAP_Q 256
@@ -4569,8 +4573,27 @@ static struct { uint64_t lo, hi; } vc_unmap_q[VC_UNMAP_Q];
 static int vc_nunmap;
 static _Atomic uint64_t vc_unmap_epoch;
 
+static void vamm_unmap_drain_render(void) {
+    if (rq_on() && !rq_current_item()) rq_drain();
+}
+static void vamm_unmap_flush_render(void) {
+    if (rq_on() && !rq_current_item()) rq_flush();
+    else renderer_flush();
+}
+static void vamm_unmap_wait_seq(uint64_t seq) {
+    wait_why = "VAMM unmap";
+    vk_wait_seq(seq);
+}
+static void vamm_unmap_destroy_buf(VkBuffer buf, VkDeviceMemory mem) {
+    vkDestroyBuffer(g_vk.dev, buf, NULL);
+    vkFreeMemory(g_vk.dev, mem, NULL);
+}
+static void vamm_unmap_note(uint64_t addr, uint64_t size, int ndead, uint64_t wait_s, bool flushed) {
+    dl_op_push(DL_OP_UNMAP, flushed ? 1 : 0, (uint16_t)ndead, 0, (uint32_t)(size >> 12), 0, wait_s, addr, size);
+}
+
 static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
-    if (!size) return;
+    if (!vamm_mode || !size) return;
     pthread_mutex_lock(&vc_unmap_lock);
     if (vc_nunmap < VC_UNMAP_Q) {
         vc_unmap_q[vc_nunmap].lo = addr;
@@ -4583,35 +4606,20 @@ static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
     }
     atomic_fetch_add(&vc_unmap_epoch, 1);
     pthread_mutex_unlock(&vc_unmap_lock);
-    uint64_t end = addr + size;
-    VImp dead[64];
-    int ndead = 0;
-    pthread_mutex_lock(&vimp_lock);
-    for (int i = nvimp - 1; i >= 0 && ndead < 64; i--) {
-        if (vimp[i].addr < end && vimp[i].addr + vimp[i].size > addr) {
-            dead[ndead++] = vimp[i];
-            if (vimp[i].mapped) vamm_copy_count--;
-            gc_imported_bytes -= vimp[i].size;
-            gc_imported--;
-            vimp[i] = vimp[--nvimp];
-            gc_gen++;
-        }
-    }
-    pthread_mutex_unlock(&vimp_lock);
-    if (!ndead) return;
-    rec_drain_published();
-    uint64_t cur_pending = vk_pending_seq(), wait_s = 0;
-    for (int i = 0; i < ndead; i++)
-        if (dead[i].last_seq < cur_pending && dead[i].last_seq > wait_s) wait_s = dead[i].last_seq;
-    if (wait_s && wait_s > vk_completed_seq()) vk_wait_seq(wait_s);
-    for (int i = 0; i < ndead; i++) {
-        if (dead[i].last_seq < cur_pending) {
-            vkDestroyBuffer(g_vk.dev, dead[i].buf, NULL);
-            vkFreeMemory(g_vk.dev, dead[i].mem, NULL);
-        } else {
-            vk_defer_buffer(dead[i].buf, dead[i].mem);
-        }
-    }
+    static const VammUnmapOps ops = {
+        .drain_render = vamm_unmap_drain_render,
+        .flush_render = vamm_unmap_flush_render,
+        .pending_seq = vk_pending_seq,
+        .completed_seq = vk_completed_seq,
+        .wait_submitted = rec_wait_submitted,
+        .wait_seq = vamm_unmap_wait_seq,
+        .destroy_buf = vamm_unmap_destroy_buf,
+        .is_stopping = rq_stopping,
+        .note_unmap = vamm_unmap_note,
+    };
+    int nd = vamm_unmap_sync_exec(vimp, &nvimp, &vimp_lock, &gc_gen, &vamm_copy_count, &gc_imported, &gc_imported_bytes,
+                                  vimp_unmap_hist, &vimp_unmap_hist_n, &vamm_touch_inflight, addr, size, &ops);
+    if (nd < 0) FATAL("[vk] VAMM unmap: out of memory collecting overlapping regions\n");
 }
 
 static void gc_scan_pointers(const uint32_t *w, uint64_t bytes) {
@@ -4661,8 +4669,9 @@ static bool gc_scan_needed(void) {
     static int c_scanned = -1, c_warned;
     static bool c_need = true;
     uint64_t heap = gmem_heap_size();
-    if (heap != c_heap || gc_gen != c_gen || gc_scanned != c_scanned || gc_scan_warned != c_warned) {
-        c_heap = heap; c_gen = gc_gen; c_scanned = gc_scanned; c_warned = gc_scan_warned;
+    uint32_t gen = atomic_load_explicit(&gc_gen, memory_order_acquire);
+    if (heap != c_heap || gen != c_gen || gc_scanned != c_scanned || gc_scan_warned != c_warned) {
+        c_heap = heap; c_gen = gen; c_scanned = gc_scanned; c_warned = gc_scan_warned;
         c_need = false;
         if (gc_scanned < GC_SCAN_MAX || !gc_scan_warned) {
             int n = (int)((heap + (1ull << gc_shift) - 1) >> gc_shift);
@@ -4750,7 +4759,8 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX], const VDirE
     // (windows: also when the heap was imported again since - guest_direct / gfast_prepare re-import as it grows
     // mid-submission, and a set still on the old import read zeros past its end for the rest of the submission)
     static VkBuffer gc_set_heap;
-    if (gc_set_seq != seq || gc_set_gen != gc_gen || (!gc_lazy && gc_set_heap != gmem_buf)) { ncache = 0; next = 0; gc_set = VK_NULL_HANDLE; }
+    uint32_t cur_gc_gen = atomic_load_explicit(&gc_gen, memory_order_acquire);
+    if (gc_set_seq != seq || gc_set_gen != cur_gc_gen || (!gc_lazy && gc_set_heap != gmem_buf)) { ncache = 0; next = 0; gc_set = VK_NULL_HANDLE; }
     if (!gc_lazy) {
         if (gc_set) return gc_set;
     } else {
@@ -4765,10 +4775,11 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX], const VDirE
         if (!ncache) {
             static uint32_t vtab[GMEM_VAMM_TOTAL * 4];
             static uint32_t vtab_gen;
-            if (!vtab_gen || vtab_gen != gc_gen) {
+            pthread_mutex_lock(&vimp_lock);
+            cur_gc_gen = atomic_load_explicit(&gc_gen, memory_order_acquire);
+            if (!vtab_gen || vtab_gen != cur_gc_gen) {
                 memset(vtab, 0, sizeof(uint32_t) * GMEM_VAMM_BUCKETS * 4);
                 uint32_t ex_next = GMEM_VAMM_BUCKETS;
-                pthread_mutex_lock(&vimp_lock);
                 for (int i = 0; i < nvimp; i++) {
                     uint64_t off = vimp[i].addr - ALIAS_BASE;
                     uint32_t c = (uint32_t)(off >> gc_shift);
@@ -4791,13 +4802,11 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX], const VDirE
                         vtab[c * 4 + 3] = ew | 0x80000000u;
                     }
                 }
-                pthread_mutex_unlock(&vimp_lock);
-                vtab_gen = gc_gen ? gc_gen : 1;
+                vtab_gen = cur_gc_gen;
             } else {
-                pthread_mutex_lock(&vimp_lock);
                 for (int i = 0; i < nvimp; i++) vimp[i].last_seq = seq;
-                pthread_mutex_unlock(&vimp_lock);
             }
+            pthread_mutex_unlock(&vimp_lock);
             tab_span = vk_transient_copy(vtab, sizeof vtab, 256);
         }
         bi[0] = (VkDescriptorBufferInfo){tab_span.buf, tab_span.off, sizeof(uint32_t) * GMEM_VAMM_TOTAL * 4};
@@ -4852,7 +4861,7 @@ static VkDescriptorSet gmem_chunk_set(const int dk[GMEM_DIRECT_MAX], const VDirE
         }
     }
     rec_UpdateDescriptorSets(nw, w);
-    gc_set = set; gc_set_seq = seq; gc_set_gen = gc_gen; gc_set_heap = gmem_buf;
+    gc_set = set; gc_set_seq = seq; gc_set_gen = cur_gc_gen; gc_set_heap = gmem_buf;
     return set;
 }
 
@@ -5771,7 +5780,8 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
     return true;
 }
 
-static int g_cs_n;  // (compute program table below)
+static CsEnt g_cs_tab[CS_TAB];  // compute programs by code address (open-addressing hash table)
+static int g_cs_n;
 
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
@@ -5779,6 +5789,7 @@ static int g_cs_n;  // (compute program table below)
 void vk_exec_reset(void) {
     memset(prog_tab, 0, sizeof prog_tab);
     memset(pipe_tab, 0, sizeof pipe_tab);
+    memset(g_cs_tab, 0, sizeof g_cs_tab);
     key_gen++;  // (the key memo: the tables' answers are gone)
     ds_gen++;   // (set reuse: the heap import below is destroyed at once)
     g_cs_n = 0;
@@ -5808,9 +5819,12 @@ void vk_exec_reset(void) {
         vkFreeMemory(g_vk.dev, vimp[i].mem, NULL);
     }
     nvimp = 0;
-    vamm_copy_count = 0;
+    vimp_unmap_hist_n = 0;
+    memset(vimp_unmap_hist, 0, sizeof vimp_unmap_hist);
+    atomic_store_explicit(&vamm_copy_count, 0, memory_order_relaxed);
     pthread_mutex_unlock(&vimp_lock);
-    gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0; gc_gen++;  // (gc_remembered stays: the same heap layout next boot)
+    gc_imported = 0; gc_scanned = 0; gc_imported_bytes = 0;
+    atomic_fetch_add_explicit(&gc_gen, 1, memory_order_release);  // (gc_remembered stays: the same heap layout next boot)
     gc_remembered_heap = 0;  // (imported again at the next boot's first chunk set)
     {
         uint32_t miss_n = (uint32_t)(vamm_mode ? GMEM_VAMM_BUCKETS : GC_MAX);
@@ -5840,6 +5854,132 @@ void vk_exec_reset(void) {
     vc_epoch++;
     snap_reset();  // (overlap: the storage copies' ring follows the heap, decided again once it is set up)
     st_defaults();
+}
+
+void vk_devlost_dump(void) {
+    static atomic_flag dump_once = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&dump_once)) return;
+    uint64_t comp = g_vk.dev && g_vk.timeline ? vk_completed_seq() : 0;
+    LOG("[vk] devlost state: submit_seq=%llu rec_submitted=%llu completed=%llu vamm=%d nvimp=%d gc_imported=%d nchunks=%d ring_mb=%llu\n",
+        (unsigned long long)atomic_load_explicit(&submit_seq, memory_order_acquire),
+        (unsigned long long)rec_submitted(), (unsigned long long)comp,
+        vamm_mode ? 1 : 0, nvimp, gc_imported, nchunks, (unsigned long long)(ring_bytes >> 20));
+    uint32_t total = atomic_load_explicit(&dl_op_n, memory_order_acquire);
+    uint32_t start = total > 64u ? total - 64u : 0u;
+    if (total) {
+        LOG("[vk] recent GPU operations before device loss (last %u of %u, oldest first):\n", total - start, total);
+        for (uint32_t i = start; i < total; i++) {
+            DlOp op = dl_ops[i & 63u];
+            switch (op.kind) {
+            case DL_OP_SUBMIT:
+                LOG("[vk]   submit seq=%llu flags=%#x (total_draws=%u total_dispatches=%u)\n",
+                    (unsigned long long)op.seq, op.flags, op.w, op.h);
+                break;
+            case DL_OP_PASS:
+                LOG("[vk]   pass seq=%llu ncolor=%u depth=%u %ux%u fmt0=%#llx depth_tex=%#llx\n",
+                    (unsigned long long)op.seq, op.a, op.b, op.w, op.h, (unsigned long long)op.h1, (unsigned long long)op.h2);
+                break;
+            case DL_OP_DRAW:
+                LOG("[vk]   draw seq=%llu indexed=%u count=%u inst=%u vs=%#llx fs=%#llx\n",
+                    (unsigned long long)op.seq, op.flags & 1u, op.w, op.h, (unsigned long long)op.h1, (unsigned long long)op.h2);
+                break;
+            case DL_OP_DISPATCH:
+                LOG("[vk]   dispatch seq=%llu grid=%ux%ux%u gmem=%u cs=%#llx hash=%#llx\n",
+                    (unsigned long long)op.seq, op.w, op.h, op.a, op.flags, (unsigned long long)op.h1, (unsigned long long)op.h2);
+                break;
+            case DL_OP_COPY:
+                LOG("[vk]   copy seq=%llu src=%ux%u(f%#llx) -> dst=%ux%u(f%#llx)\n",
+                    (unsigned long long)op.seq, op.a, op.b, (unsigned long long)op.h1, op.w, op.h, (unsigned long long)op.h2);
+                break;
+            case DL_OP_UNMAP:
+                LOG("[vk]   vamm_unmap ndead=%u wait_seq=%llu flushed=%u guest=%#llx+%#llx\n",
+                    op.a, (unsigned long long)op.seq, op.flags, (unsigned long long)op.h1, (unsigned long long)op.h2);
+                break;
+            default: break;
+            }
+        }
+    }
+    if (dl_on > 0 && dl_n > 0) {
+        LOG("[vk] devlost text trace:\n");
+        for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
+    }
+}
+
+void vk_fault_identify_addr(uint64_t gpu_addr, uint64_t precision) {
+    uint64_t span = precision ? precision : 1;
+    uint64_t q1 = gpu_addr <= UINT64_MAX - span ? gpu_addr + span : UINT64_MAX;
+    bool locked = false;
+    for (int t = 0; t < 50; t++) {
+        if (pthread_mutex_trylock(&vimp_lock) == 0) { locked = true; break; }
+        SDL_Delay(1);
+    }
+    int matches = 0;
+    uint64_t best_dist = UINT64_MAX, best_bda = 0, best_size = 0, best_guest = 0, best_seq = 0;
+    const char *best_tag = NULL;
+    for (int i = 0; i < nvimp; i++) {
+        uint64_t b0 = vimp[i].bda, b1 = b0 + vimp[i].size;
+        if (!b0) continue;
+        if (b0 < q1 && b1 > gpu_addr) {
+            LOG("[vk]     -> ACTIVE VImp #%u: bda=%#llx+%#llx guest=%#llx+%#llx last_seq=%llu copy=%d\n",
+                vimp[i].id, (unsigned long long)b0, (unsigned long long)vimp[i].size,
+                (unsigned long long)vimp[i].addr, (unsigned long long)vimp[i].size,
+                (unsigned long long)vimp[i].last_seq, vimp[i].mapped ? 1 : 0);
+            matches++;
+        } else {
+            uint64_t d = gpu_addr >= b1 ? (gpu_addr - b1) : (b0 - q1);
+            if (d < best_dist) {
+                best_dist = d; best_bda = b0; best_size = vimp[i].size; best_guest = vimp[i].addr;
+                best_seq = vimp[i].last_seq; best_tag = "ACTIVE VImp";
+            }
+        }
+    }
+    uint32_t hcount = vimp_unmap_hist_n < VIMP_UNMAP_HIST ? vimp_unmap_hist_n : VIMP_UNMAP_HIST;
+    for (uint32_t i = 0; i < hcount; i++) {
+        const VImpUnmapHist *h = &vimp_unmap_hist[i];
+        uint64_t b0 = h->bda, b1 = b0 + h->size;
+        if (!b0) continue;
+        if (b0 < q1 && b1 > gpu_addr) {
+            LOG("[vk]     -> RECENTLY-UNMAPPED VImp #%u: bda=%#llx+%#llx guest=%#llx+%#llx last_seq=%llu copy=%d\n",
+                h->id, (unsigned long long)b0, (unsigned long long)h->size,
+                (unsigned long long)h->addr, (unsigned long long)h->size,
+                (unsigned long long)h->last_seq, h->mapped ? 1 : 0);
+            matches++;
+        } else {
+            uint64_t d = gpu_addr >= b1 ? (gpu_addr - b1) : (b0 - q1);
+            if (d < best_dist) {
+                best_dist = d; best_bda = b0; best_size = h->size; best_guest = h->addr;
+                best_seq = h->last_seq; best_tag = "UNMAPPED VImp";
+            }
+        }
+    }
+    if (locked) pthread_mutex_unlock(&vimp_lock);
+    for (int k = 0; k < gc_n; k++) {
+        if (!gc[k].buf || !gc[k].addr) continue;
+        uint64_t b0 = gc[k].addr, b1 = b0 + gc[k].size;
+        if (b0 < q1 && b1 > gpu_addr) {
+            LOG("[vk]     -> HEAP chunk #%d: bda=%#llx+%#llx\n", k, (unsigned long long)b0, (unsigned long long)gc[k].size);
+            matches++;
+        } else {
+            uint64_t d = gpu_addr >= b1 ? (gpu_addr - b1) : (b0 - q1);
+            if (d < best_dist) {
+                best_dist = d; best_bda = b0; best_size = gc[k].size; best_guest = HEAP_BASE + ((uint64_t)k << gc_shift);
+                best_seq = 0; best_tag = "HEAP chunk";
+            }
+        }
+    }
+    if (!matches && best_tag && best_dist <= (16ull << 20)) {
+        LOG("[vk]     -> nearest %s (+%#llx away): bda=%#llx+%#llx guest=%#llx last_seq=%llu\n",
+            best_tag, (unsigned long long)best_dist, (unsigned long long)best_bda,
+            (unsigned long long)best_size, (unsigned long long)best_guest, (unsigned long long)best_seq);
+    }
+    if (!matches) {
+        LOG("[vk]     -> no direct BDA match (vimp=%d gc=%d chunks=%d active=%d ring_mb=%llu)\n",
+            nvimp, gc_n, nchunks, active, (unsigned long long)(ring_bytes >> 20));
+        for (int i = 0; i < nchunks && i < 8; i++)
+            LOG("[vk]       chunk[%d]: size=%llu MB used=%llu seq=%llu ptr=%p\n",
+                i, (unsigned long long)(chunks[i].size >> 20), (unsigned long long)chunks[i].used,
+                (unsigned long long)chunks[i].seq, (void *)chunks[i].ptr);
+    }
 }
 
 // Shadow (sampler*Shadow) slots need a depth view whose format can be compared (VUID-vkCmdDrawIndexed-None-06479):
@@ -6147,8 +6287,6 @@ static void build_compute(void *arg) {
     slow_build(t0, "pipeline cs", cp->code, 0);
 }
 
-static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[256];  // compute programs by code address
-
 static uint64_t cs_content_key(uint64_t code_hash, const uint32_t local[3]) {
     uint64_t h = code_hash;
     for (int i = 0; i < 3; i++) { h ^= local[i]; h *= 0x100000001B3ull; }
@@ -6179,13 +6317,13 @@ static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint6
 static CsProg *compute_program(NvnProgram *np) {
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
-    struct CsEnt *tab = g_cs_tab;
-    int n = g_cs_n;
-    for (int i = 0; i < n; i++)
-        if (tab[i].addr == ss->code_addr) {
-            shader_fp_check(&tab[i].cp->p.fp[0], ss, "cs");  // (keyed by code address: shader_prep.h)
-            return tab[i].cp;
-        }
+    uint32_t insert_slot = 0;
+    bool has_slot = false;
+    CsProg *hit = (CsProg *)cs_tab_lookup(g_cs_tab, CS_TAB, ss->code_addr, &insert_slot, &has_slot);
+    if (hit) {
+        shader_fp_check(&hit->p.fp[0], ss, "cs");  // (keyed by code address: shader_prep.h)
+        return hit;
+    }
     uint32_t local[3];
     for (int i = 0; i < 3; i++) {
         local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
@@ -6198,7 +6336,7 @@ static CsProg *compute_program(NvnProgram *np) {
     uint64_t ch = shader_stage_hash(ss);
     CsProg *cp = ch && prep_cs_n ? PREP_GET(prep_cs, cs_content_key(ch, local)) : NULL;  // prepared before the game
     if (cp) {
-        if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = cp; g_cs_n = n + 1; }
+        cs_tab_insert(g_cs_tab, CS_TAB, &g_cs_n, ss->code_addr, cp, insert_slot, has_slot);
         shader_fp_check(&cp->p.fp[0], ss, "cs");
         return cp;
     }
@@ -6206,7 +6344,7 @@ static CsProg *compute_program(NvnProgram *np) {
     cp = calloc(1, sizeof *cp);
     shader_fp_check(&cp->p.fp[0], ss, "cs");  // (takes the fingerprint)
     cp->code = ss->code_addr;  // (for the build logs)
-    if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = cp; g_cs_n = n + 1; }
+    cs_tab_insert(g_cs_tab, CS_TAB, &g_cs_n, ss->code_addr, cp, insert_slot, has_slot);
     memcpy(cp->local, local, sizeof local);
     if (!translate_compute(cp, (const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, ss->code_addr))
         return cp;
@@ -6509,6 +6647,8 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_full_barrier(cb);
     gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
             (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
+    dl_op_push(DL_OP_DISPATCH, cp->si->uses_gmem ? 1 : 0, (uint16_t)gz, 0, gx, gy, vk_pending_seq(),
+               st.program->stages[5].code_addr, cp->p.fp[0].hash);
     dl_note("dispatch %ux%ux%u cs %llx gmem %d", gx, gy, gz, (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
     nfeedback = 0;
     if (ct_on()) {
@@ -7214,6 +7354,9 @@ static void draw_(CmdRec *r, bool indexed) {
         if (!use_index) rec_CmdDraw(cb, count, run_n[ri], first, base_inst + run_at[ri]);
         else rec_CmdDrawIndexed(cb, icount, run_n[ri], 0, base_vertex, base_inst + run_at[ri]);
     }
+    dl_op_push(DL_OP_DRAW, use_index ? 1 : 0, 0, 0, use_index ? icount : count, inst, vk_pending_seq(),
+               pr->prep_vh ? pr->prep_vh : st.program->stages[0].code_addr,
+               g_cur_fs_hash ? g_cur_fs_hash : (pr->prep_fh ? pr->prep_fh : st.program->stages[1].code_addr));
     stat_draws++;
     atomic_fetch_add_explicit(&hud_total_draws, 1, memory_order_relaxed);
     cum_draws++;
@@ -7475,6 +7618,8 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     vk_end_pass();
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each copy its own submission, waited on)
     gp_mark(vk_cmd(), "copy texture %ux%u -> %ux%u", st_->width, st_->height, dt->width, dt->height);
+    dl_op_push(DL_OP_COPY, (uint8_t)flags, (uint16_t)st_->width, (uint16_t)st_->height, dt->width, dt->height,
+               vk_pending_seq(), st_->format, dt->format);
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
     TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
@@ -7585,7 +7730,10 @@ static VkDescriptorSetLayout present_set_layout;
 // texture through a UNORM view (the bytes as the RGBA upload wrote them: no sRGB encoding). Recorded into the upload
 // command buffer, ahead of the frame that samples the texture.
 static bool nv12_plane(TexBackend *p, VkFormat f, uint32_t w, uint32_t h, VkCommandBuffer cb) {
-    if (p->image) vk_views_forget(p);  // (a new size: the old image is left to the driver's teardown - one per movie size)
+    if (p->image) {
+        vk_views_forget(p);
+        vk_defer_image(p->image, p->mem);
+    }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f,
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};

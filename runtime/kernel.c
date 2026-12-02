@@ -231,7 +231,6 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 static pthread_mutex_t g_memlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_vamm_op_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_vamm_epoch = 1;
-static bool (*g_vamm_overlap)(uint64_t addr, uint64_t size);
 static void (*g_vamm_unmap_sync)(uint64_t addr, uint64_t size);
 static uint64_t g_program_id;
 static uint64_t g_sysres_size;
@@ -249,7 +248,7 @@ uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE s
 uint64_t kernel_vamm_epoch(void) { return __atomic_load_n(&g_vamm_epoch, __ATOMIC_ACQUIRE); }
 
 void kernel_vamm_unmap_hook(bool (*might_overlap)(uint64_t addr, uint64_t size), void (*before_decommit)(uint64_t addr, uint64_t size)) {
-    g_vamm_overlap = might_overlap;
+    (void)might_overlap;  // vamm_unmap_sync drains render translation first, so no racy pre-filter
     g_vamm_unmap_sync = before_decommit;
 }
 
@@ -549,7 +548,7 @@ static uint32_t svc_unmap_physical(uint64_t addr, uint64_t size, bool is_alias) 
     else g_phys_mem_used = 0;
     if (removed && is_alias) __atomic_fetch_add(&g_vamm_epoch, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_memlock);
-    if (removed && is_alias && g_vamm_overlap && g_vamm_unmap_sync && g_vamm_overlap(addr, size))
+    if (removed && is_alias && g_vamm_unmap_sync)
         g_vamm_unmap_sync(addr, size);
     if (removed) plat_decommit(addr, size);
     pthread_mutex_unlock(&g_vamm_op_lock);
@@ -1148,6 +1147,8 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         pthread_mutex_lock(&g_memlock);
         region_remove_range_locked(x[0], x[2], 0xB, false);
         pthread_mutex_unlock(&g_memlock);
+        if (x[2] && x[0] < ALIAS_BASE + ALIAS_SIZE && x[0] + x[2] > x[0] && x[0] + x[2] > ALIAS_BASE && g_vamm_unmap_sync)
+            g_vamm_unmap_sync(x[0], x[2]);
         plat_decommit(x[0], x[2]);
         x[0] = R_OK;
         break;
@@ -1246,6 +1247,8 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         pthread_mutex_lock(&g_memlock);
         region_remove_range_locked(x[1], x[2], 6, false);
         pthread_mutex_unlock(&g_memlock);
+        if (x[2] && x[1] < ALIAS_BASE + ALIAS_SIZE && x[1] + x[2] > x[1] && x[1] + x[2] > ALIAS_BASE && g_vamm_unmap_sync)
+            g_vamm_unmap_sync(x[1], x[2]);
         plat_decommit(x[1], x[2]);
         x[0] = R_OK;
         break;  // UnmapSharedMemory
