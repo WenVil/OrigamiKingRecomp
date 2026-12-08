@@ -197,25 +197,58 @@ bool rt_interactive_loading(void) { return s_interactive_loading; }
 static void load_npdm_metadata(const char *npdm_path) {
     uint64_t program_id = 0;
     uint32_t sys_res_size = 0;
+    uint64_t allowed_core_mask = 0x7ull;  // Switch application default: cores 0..2
+    int default_core = 0;
     FILE *f = plat_fopen(npdm_path, "rb");
     if (f) {
         uint8_t meta[0x80];
         if (fread(meta, 1, sizeof meta, f) == sizeof meta && !memcmp(meta, "META", 4)) {
+            default_core = (int)meta[0x0F];
             memcpy(&sys_res_size, meta + 0x14, 4);
             uint32_t aci0_off = 0, aci0_sz = 0;
             memcpy(&aci0_off, meta + 0x70, 4);
             memcpy(&aci0_sz, meta + 0x74, 4);
             if (aci0_off >= sizeof meta && aci0_sz >= 0x18 && fseek(f, (long)aci0_off, SEEK_SET) == 0) {
-                uint8_t aci0[0x18];
-                if (fread(aci0, 1, sizeof aci0, f) == sizeof aci0 && !memcmp(aci0, "ACI0", 4))
+                uint8_t aci0[0x40];
+                size_t want = aci0_sz >= sizeof aci0 ? sizeof aci0 : 0x18;
+                if (fread(aci0, 1, want, f) == want && !memcmp(aci0, "ACI0", 4)) {
                     memcpy(&program_id, aci0 + 0x10, 8);
+                    if (want >= 0x38) {
+                        uint32_t kac_off = 0, kac_sz = 0;
+                        memcpy(&kac_off, aci0 + 0x30, 4);
+                        memcpy(&kac_sz, aci0 + 0x34, 4);
+                        if (kac_sz >= 4 && kac_sz <= 0x10000 && kac_off <= aci0_sz && kac_sz <= aci0_sz - kac_off &&
+                            fseek(f, (long)(aci0_off + kac_off), SEEK_SET) == 0) {
+                            uint32_t count = kac_sz / 4;
+                            for (uint32_t i = 0; i < count; i++) {
+                                uint32_t desc = 0;
+                                if (fread(&desc, 4, 1, f) != 1) break;
+                                // Horizon KAC Type 3 (KernelFlags: low 4 bits == 0b0111):
+                                // bits 16..23 = min_core_id, bits 24..31 = max_core_id.
+                                if ((desc & 0xFu) == 0x7u) {
+                                    uint32_t min_core = (desc >> 16) & 0xFFu;
+                                    uint32_t max_core = (desc >> 24) & 0xFFu;
+                                    if (min_core <= max_core && max_core < 64) {
+                                        uint64_t mask = 0;
+                                        for (uint32_t c = min_core; c <= max_core; c++) mask |= (1ull << c);
+                                        if (mask) allowed_core_mask = mask;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         fclose(f);
     }
-    LOG("[boot] npdm: ProgramId=%016llx SystemResourceSize=0x%x\n",
-        (unsigned long long)program_id, (unsigned)sys_res_size);
+    if (default_core < 0 || default_core >= 64 || !(allowed_core_mask & (1ull << default_core)))
+        default_core = __builtin_ctzll(allowed_core_mask);
+    LOG("[boot] npdm: ProgramId=%016llx SystemResourceSize=0x%x AllowedCoreMask=0x%llx DefaultCore=%d\n",
+        (unsigned long long)program_id, (unsigned)sys_res_size, (unsigned long long)allowed_core_mask, default_core);
     kernel_set_npdm_info(program_id, sys_res_size);
+    kernel_set_npdm_core_mask(allowed_core_mask, default_core);
 }
 
 void boot_prepare(const char *root, int *stage) {

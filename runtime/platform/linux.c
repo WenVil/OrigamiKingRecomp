@@ -295,6 +295,10 @@ int plat_cpu_count(void) {
 }
 
 void plat_thread_guest(int prio) { (void)prio; }  // (the OS's default scheduling serves the game here)
+void plat_thread_set_priority(uintptr_t handle, int prio) { (void)handle; (void)prio; }
+void plat_thread_set_core_mask(uintptr_t handle, uint64_t guest_core_mask) { (void)handle; (void)guest_core_mask; }
+uint64_t plat_horizon_host_mask(uint64_t guest_core_mask) { (void)guest_core_mask; return 0; }
+uint64_t plat_horizon_render_cpu_set_mask(void) { return 0; }
 
 void plat_thread_realtime(uint64_t period_ns) {
     (void)period_ns;

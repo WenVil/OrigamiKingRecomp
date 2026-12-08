@@ -8,10 +8,11 @@
 
 ## 1. 项目简介、公测定位与版权声明
 
-- **当前版本阶段：** **`v0.1.0-beta.5`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
-  - **`v0.1.0-beta.5` 核心修复说明：**
-    - **3D 光照探针纹理布局修复：** 修复 `NVNpackagedTextureLayout` 的高低半字节 `block_height_log2` / `block_depth_log2` 解析与保持逻辑（`runtime/nvn/objects.c`、`runtime/nvn/tegra.c`），根治野餐之路等场景天穹死黑与光照探针异常着色问题。
-    - **P0 GPU Fault / 竞态 / 泄漏稳定性修复：** 为渲染延迟回收队列（`dead[]`）增加互斥锁与 `_Atomic` 序号；解除 `vamm_unmap_sync` 的 64 条 VImp 截断并在 `plat_decommit` 前完整排空渲染线程与在途 GPU Fence；将 Compute 着色器表 `g_cs_tab` 扩容至 `2048` 避免全作 449 个 Compute 溢出；修复 `VK_EXT_device_fault` 诊断屏蔽并附带最近 GPU 操作环与 BDA 反查；消除 NVN 纹理重建、内存池孤儿纹理、描述符池及 NV12 镜像泄漏（`GAMELIB_ID` 保持不变，老玩家现有 `lasgame_*.dll` 无需重编即可直接升级）。
+- **当前版本阶段：** **`v0.1.0-beta.6`（Public Beta 公测版）** — 原生 Windows x86-64 / Vulkan 1.3 运行时。
+  - **`v0.1.0-beta.6` 核心更新要点：**
+    - **Horizon OS 核心亲和性、优先级调度与条件变量规范：** 按 `main.npdm` 真实解析 `AllowedCoreMask`（`0x7`）与 `DefaultCore`（`0`）驱动 `svcGetInfo(0)`，将 Horizon Core 0–2 映射至独立 P-core 逻辑核（同核客机线程物理串行、渲染线程避开 Core 0），并修正带超时条件变量转入 `WAIT_MUTEX` 的唤醒交接逻辑，从底层修复长时游玩下的 AngelScript GC/脚本并发竞态（`runtime/kernel.c`、`runtime/main.c`、`runtime/platform/windows.c`）。
+    - **描述符池并发加固、三大哈希表动态扩容与去历史污染：** 消除异步渲染队列下的描述符池并发 Double-Free/UAF 并保持 `DescPoolReg` O(1) 槽位复用；将 `prog_tab` / `pipe_tab` / `g_cs_tab` 统一升级为自动 2× 扩容开放寻址哈希表（`PtrHashTab`）；移除非塞尔达作品的 `4x` 堆放大与硬编码 AOC 基准 ID（`runtime/nvn/objects.c`、`runtime/nvn/vulkan/exec_p0.h`、`runtime/hle/heaps.c`、`runtime/services/misc.c`）。
+    - **`TexBackend` 显存预算 LRU 淘汰与 `views_forget` / `vc_tab` 性能优化：** 接入 `VK_EXT_memory_budget` 动态软上限与帧边界安全 LRU 淘汰（精确计入 ASTC 软解 RGBA8 占用、严格保护 GPU 写入目标与当前帧热纹理、支持按需透明重建上传，并在 VAMM 解映射时在渲染线程联动清扫残留纹理），`[vk] memory` 日志补齐 `blockCount` 与纹理淘汰统计；将 `views_forget()` 优化为 O(k) 侵入式链表且仅在真实删视图时递增 `vk_view_gen++`；修复 `vc_tab` 删除断链并改用规范墓碑压缩、常规提交回收与 O(1) 侵入式 LRU（`GAMELIB_ID` 保持不变，老玩家现有 `lasgame_*.dll` 无需重编即可直接升级）。
 - **唯一支持的游戏版本：** **`v1.0.1`**
   - Title ID：`0100A3900C3E2000`
   - `exefs/main` Build ID：`E74395F066FD8CCB51EC17B39B3DA2C8CF520089`（短前缀：`E74395F066FD8CCB`）
@@ -30,8 +31,8 @@
 - **处理器：** 支持 **AVX2** 指令集的 x86-64 CPU（`-march=x86-64-v3`，启动时自动检测）
 - **显卡：** 支持 **Vulkan 1.3** 的显卡及最新官方驱动（系统 `vulkan-1.dll`）
 
-### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.5-windows.zip`）
-1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.5-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
+### 从零到进游戏五步流程（`OrigamiKingRecomp-v0.1.0-beta.6-windows.zip`）
+1. **解压发行包**：将 `OrigamiKingRecomp-v0.1.0-beta.6-windows.zip` 解压至**无中文字符、非系统保护**的可写目录（切勿放入 `Program Files` 等只读受限目录）。
 2. **启动程序**：双击 `OrigamiKingRecomp.exe` *(**无需安装 MSYS2、Python 或任何外部编译器** —— 发行包已内置独立 `lasgen` 代码生成器与精简预构建 `Zig 0.17.0` 工具链；亦内置 [`recomplauncher.json`](recomplauncher.json) 支持 RecompLauncher 一键接入)*。
 3. **选择游戏目录**：点击浏览并选择已解包好的文件夹（需直接包含 `exefs/` 与 `romfs/` 子目录）。
 4. **等待一次性本机重编译**：首次启动将全自动把你自备的 Switch 机器码重编译为原生 `lasgame_E74395F066FD8CCB.dll`。

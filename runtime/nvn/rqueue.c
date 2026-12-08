@@ -35,16 +35,17 @@ __thread uint64_t g_rq_lock_ns;
 __thread uint64_t g_present_ns, g_hooks_ns;  // (the backends' backend_present)
 extern __thread uint64_t g_blocked_ns;  // kernel.c: idle time of the presenting thread (frame pacing)
 
-enum { IT_EXEC, IT_PRESENT, IT_DESTROY, IT_UPLOAD, IT_FLUSH, IT_LOADING, IT_DESTROY_POOL, IT_COUNT };
-static const char *const kind_name[IT_COUNT] = {"exec", "present", "destroy", "upload", "flush", "loading", "destroy-pool"};
+enum { IT_EXEC, IT_PRESENT, IT_DESTROY, IT_UPLOAD, IT_FLUSH, IT_LOADING, IT_DESTROY_POOL, IT_CALL, IT_COUNT };
+static const char *const kind_name[IT_COUNT] = {"exec", "present", "destroy", "upload", "flush", "loading", "destroy-pool", "call"};
 typedef struct {
     int kind;
-    uint64_t handle;  // EXEC
+    uint64_t handle;  // EXEC / DESTROY_POOL / CALL arg0
     NvnTexture *tex;  // PRESENT / DESTROY / UPLOAD
-    uint64_t frame;   // PRESENT
+    uint64_t frame;   // PRESENT / CALL arg1
     bool advance;     // PRESENT: a new frame (false: the last one again, backend_represent)
-    int up_kind;      // UPLOAD
+    int up_kind;      // UPLOAD / DESTROY_POOL is_sampler
     void *data;
+    void (*fn)(uint64_t, uint64_t);  // CALL
     uint32_t w, h, stride, uv_off;
 } Item;
 
@@ -286,6 +287,9 @@ static void *run(void *arg) {
             }
             break;
         }
+        case IT_CALL:
+            if (it.fn) it.fn(it.handle, it.frame);
+            break;
         }
         backend_pool_pop(pool);
         uint64_t gs = renderer_issued_seq(), c1 = plat_thread_cpu_ns();  // (its last submission; renderer_wait_seq waits for it)
@@ -482,6 +486,17 @@ void rq_flush(void) {
     Item it = {.kind = IT_FLUSH};
     if (!enqueue(&it, NULL, 0)) return;
     rq_drain();
+}
+
+void rq_run_sync(void (*fn)(uint64_t, uint64_t), uint64_t a, uint64_t b) {
+    if (!fn || atomic_load(&stopping)) return;
+    if (atomic_load(&on) <= 0 || !atomic_load(&started) || rq_current_item()) {
+        fn(a, b);
+        return;
+    }
+    Item it = {.kind = IT_CALL, .fn = fn, .handle = a, .frame = b};
+    uint64_t q = enqueue(&it, NULL, 0);
+    if (q) rq_wait_item(q);
 }
 
 void rq_loading(int stage) {

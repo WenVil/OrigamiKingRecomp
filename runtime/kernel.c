@@ -15,7 +15,10 @@
 #define R_OK 0
 #define R_TIMEOUT 0xEA01
 #define R_CANCELLED 0xEC01
+#define R_INVALID_PRIORITY 0xE001
+#define R_INVALID_CORE_ID 0xE201
 #define R_INVALID_HANDLE 0xE401
+#define R_INVALID_COMBINATION 0xE801
 #define R_INVALID_STATE 0xFA01
 #define R_INVALID_ADDRESS 0xCC01
 #define R_INVALID_SIZE 0xCA01
@@ -238,6 +241,8 @@ static uint64_t g_phys_mem_used;
 static uint64_t g_phys_mem_peak;
 static uint64_t g_vamm_map_ops;
 static uint64_t g_user_exn_ctx;
+static uint64_t g_allowed_core_mask = 0x7ull;  // InfoType_AllowedCpuIdBitmask (NPDM KAC, default cores 0..2)
+static int g_default_core = 0;                 // NPDM default main core
 
 typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
 static Region *regions;
@@ -302,6 +307,23 @@ void kernel_set_npdm_info(uint64_t program_id, uint32_t system_resource_size) {
     g_vamm_map_ops = 0;
     g_user_exn_ctx = 0;
     pthread_mutex_unlock(&g_memlock);
+}
+
+uint64_t kernel_program_id(void) {
+    pthread_mutex_lock(&g_memlock);
+    uint64_t pid = g_program_id;
+    pthread_mutex_unlock(&g_memlock);
+    return pid;
+}
+
+void kernel_set_npdm_core_mask(uint64_t allowed_core_mask, int default_core) {
+    if (!allowed_core_mask) allowed_core_mask = 0x7ull;
+    if (default_core < 0 || default_core >= 64 || !(allowed_core_mask & (1ull << (unsigned)default_core)))
+        default_core = __builtin_ctzll(allowed_core_mask);
+    pthread_mutex_lock(&g_klock);
+    __atomic_store_n(&g_allowed_core_mask, allowed_core_mask, __ATOMIC_RELEASE);
+    g_default_core = default_core;
+    pthread_mutex_unlock(&g_klock);
 }
 
 static void regions_ensure(int need) {
@@ -586,8 +608,11 @@ void rt_unwind_point(void) {
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
-    plat_thread_guest(t->prio);
-    if (t->is_main) plat_thread_perf_core(PLAT_PERF_GAME);  // (the game's frame runs here)
+    if (t->is_main) plat_thread_perf_core(PLAT_PERF_GAME);  // EcoQoS off; affinity applied below
+    pthread_mutex_lock(&g_klock);
+    plat_thread_set_priority(0, t->prio);
+    plat_thread_set_core_mask(0, t->core_mask);
+    pthread_mutex_unlock(&g_klock);
     crash_handler_install();
     rt_set_fpcr(0);
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
@@ -606,8 +631,12 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     pthread_cond_init(&t->cond, NULL);
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
+    int resolved = core < 0 ? g_default_core : core;
+    if (resolved < 0 || resolved >= 64) resolved = 0;
     t->prio = prio;
-    t->core = core < 0 ? 0 : core;
+    t->core = resolved;
+    t->ideal_core = resolved;
+    t->core_mask = 1ull << (unsigned)resolved;  // Horizon svcCreateThread starts pinned to its single ideal_core
     t->cpu.x[0] = arg;
     t->cpu.sp = stack_top & ~15ull;
     t->cpu.excl_addr = ~0ull;
@@ -627,23 +656,33 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
 
 static void thread_start(KThread *t) {
 #ifdef _WIN32
-    t->host = guest_thread_create(thread_main, t, 256u << 20);
-    if (!t->host) FATAL("Could not create a game thread.\n");
+    uintptr_t host = guest_thread_create(thread_main, t, 256u << 20);
+    if (!host) FATAL("Could not create a game thread.\n");
+    pthread_mutex_lock(&g_klock);
+    t->host = host;
     t->started = true;
+    if (!t->finished) {
+        plat_thread_set_priority(host, t->prio);
+        plat_thread_set_core_mask(host, t->core_mask);
+    }
+    pthread_mutex_unlock(&g_klock);
 #else
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 256ull << 20);  // guest recursion runs on the host stack
+    pthread_mutex_lock(&g_klock);
     t->started = true;
-    pthread_create(&t->host, &attr, thread_main, t);
+    int r = pthread_create(&t->host, &attr, thread_main, t);
+    pthread_mutex_unlock(&g_klock);
     pthread_attr_destroy(&attr);
+    if (r != 0) FATAL("Could not create a game thread.\n");
 #endif
 }
 
 KThread *kernel_create_main_thread(uint64_t entry, uint64_t stack_size, int prio) {
     uint64_t stack = STACK_BASE + STACK_SIZE - ((stack_size + 0xFFFF) & ~0xFFFFull);
     region_add(stack, stack_size, 0xB, 3);
-    KThread *t = thread_new(entry, 0, stack + stack_size, prio, 0);
+    KThread *t = thread_new(entry, 0, stack + stack_size, prio, g_default_core);
     t->is_main = true;
     t->handle = kernel_new_handle(&t->obj);
     return t;
@@ -745,8 +784,12 @@ static uint32_t block_current(int64_t timeout_ns) {
             t->wait_result = R_CANCELLED;
             break;
         }
-        if (!kwait(timeout_ns, &ts)) {
-            if (t->wait_kind == WAIT_NONE) break;  // (woken just as the time ran out: the waker's result stands)
+        // Horizon OS: once a timed condition-variable wait has been signaled and transitions to
+        // WAIT_MUTEX for mutex reacquisition, its condvar timer is cancelled and mutex acquisition is untimed.
+        int64_t wait_ns = (t->wait_kind == WAIT_MUTEX) ? -1 : timeout_ns;
+        if (!kwait(wait_ns, &ts)) {
+            if (t->wait_kind == WAIT_NONE) break;     // (woken just as the time ran out: the waker's result stands)
+            if (t->wait_kind == WAIT_MUTEX) continue; // (signaled right as timer fired: finish untimed mutex wait)
             t->wait_kind = WAIT_NONE;
             t->wait_result = R_TIMEOUT;
             break;
@@ -830,6 +873,13 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     // Enter saw its own handle in the lock word and ArbitrateLock waited on itself forever (issue #19's thread dump: a
     // controller thread's timer-event wait).
     uint32_t r = block_current(timeout);
+    if (r != R_OK) {
+        // Horizon OS: clear *key to 0 if no remaining condvar waiters are queued on it after timeout/cancel.
+        bool any_left = false;
+        for (KThread *w = g_waitlist; w; w = w->wnext)
+            if (w->wait_kind == WAIT_CONDVAR && w->wait_addr == key) { any_left = true; break; }
+        if (!any_left) __atomic_store_n(u32p(key), 0, __ATOMIC_SEQ_CST);
+    }
     if (traced) kt(KT_WAIT_END, key, mutex, rdw(key), rdw(mutex), 0, r);
     pthread_mutex_unlock(&g_klock);
     return r;
@@ -1120,6 +1170,114 @@ static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
         c->x[1], c->x[2], pc);
 }
 
+// Horizon thread core-mask & priority helpers (called from svc_impl and host unit tests).
+static uint32_t svc_set_thread_priority(uint32_t handle, int32_t prio) {
+    if (prio < 0 || prio > 63) return R_INVALID_PRIORITY;
+    pthread_mutex_lock(&g_klock);
+    KObject *o = handle_get(handle);
+    if (!o || o->type != KOBJ_THREAD) {
+        pthread_mutex_unlock(&g_klock);
+        return R_INVALID_HANDLE;
+    }
+    KThread *t = (KThread *)o;
+    t->prio = (int)prio;
+    if (t == t_cur) plat_thread_set_priority(0, t->prio);
+    else if (t->started && !t->finished) plat_thread_set_priority((uintptr_t)t->host, t->prio);
+    pthread_mutex_unlock(&g_klock);
+    return R_OK;
+}
+
+static uint32_t svc_get_thread_core_mask(uint32_t handle, int32_t *out_ideal_core, uint64_t *out_mask) {
+    pthread_mutex_lock(&g_klock);
+    KObject *o = handle_get(handle);
+    if (!o || o->type != KOBJ_THREAD) {
+        pthread_mutex_unlock(&g_klock);
+        if (out_ideal_core) *out_ideal_core = 0;
+        if (out_mask) *out_mask = 0;
+        return R_INVALID_HANDLE;
+    }
+    KThread *t = (KThread *)o;
+    if (out_ideal_core) *out_ideal_core = (int32_t)t->ideal_core;
+    if (out_mask) *out_mask = t->core_mask;
+    pthread_mutex_unlock(&g_klock);
+    return R_OK;
+}
+
+// Horizon OS svcSetThreadCoreMask(handle, ideal_core, affinity_mask):
+// - ideal_core == -2 (IdealCoreUseProcessValue): reset ideal_core to NPDM default core and mask to (1 << default).
+// - ideal_core == -3 (IdealCoreNoUpdate): preserve current ideal_core, validate it is in affinity_mask if >= 0.
+// - ideal_core == -1 (IdealCoreDontCare): clear preferred core, allow any core in affinity_mask.
+// - ideal_core >= 0: must be allowed by process core mask and present in affinity_mask.
+static uint32_t svc_set_thread_core_mask(uint32_t handle, int32_t ideal_core, uint64_t affinity_mask) {
+    pthread_mutex_lock(&g_klock);
+    KObject *o = handle_get(handle);
+    if (!o || o->type != KOBJ_THREAD) {
+        pthread_mutex_unlock(&g_klock);
+        return R_INVALID_HANDLE;
+    }
+    KThread *t = (KThread *)o;
+    uint64_t allowed = __atomic_load_n(&g_allowed_core_mask, __ATOMIC_ACQUIRE);
+    int32_t new_ideal = ideal_core;
+    uint64_t new_mask = affinity_mask;
+
+    if (ideal_core == -2) {
+        new_ideal = (int32_t)g_default_core;
+        new_mask = 1ull << (unsigned)g_default_core;
+    } else {
+        if ((affinity_mask & ~allowed) != 0) {
+            pthread_mutex_unlock(&g_klock);
+            return R_INVALID_CORE_ID;
+        }
+        if (affinity_mask == 0) {
+            pthread_mutex_unlock(&g_klock);
+            return R_INVALID_COMBINATION;
+        }
+        if (ideal_core == -3) {
+            new_ideal = (int32_t)t->ideal_core;
+            if (new_ideal >= 0 && !(affinity_mask & (1ull << (unsigned)new_ideal))) {
+                pthread_mutex_unlock(&g_klock);
+                return R_INVALID_COMBINATION;
+            }
+        } else if (ideal_core == -1) {
+            new_ideal = -1;
+        } else if (ideal_core >= 0) {
+            if (ideal_core >= 64 || !(allowed & (1ull << (unsigned)ideal_core))) {
+                pthread_mutex_unlock(&g_klock);
+                return R_INVALID_CORE_ID;
+            }
+            if (!(affinity_mask & (1ull << (unsigned)ideal_core))) {
+                pthread_mutex_unlock(&g_klock);
+                return R_INVALID_COMBINATION;
+            }
+        } else {
+            pthread_mutex_unlock(&g_klock);
+            return R_INVALID_CORE_ID;
+        }
+    }
+
+    t->ideal_core = (int)new_ideal;
+    t->core_mask = new_mask;
+    if (new_ideal >= 0) __atomic_store_n(&t->core, (int)new_ideal, __ATOMIC_RELAXED);
+    else if (!(new_mask & (1ull << (unsigned)t->core)))
+        __atomic_store_n(&t->core, __builtin_ctzll(new_mask), __ATOMIC_RELAXED);
+
+    if (t == t_cur) plat_thread_set_core_mask(0, t->core_mask);
+    else if (t->started && !t->finished) plat_thread_set_core_mask((uintptr_t)t->host, t->core_mask);
+
+    uint64_t entry = t->entry;
+    uint32_t th = t->handle;
+    int cur_core = t->core;
+    pthread_mutex_unlock(&g_klock);
+
+    static int mask_logs;
+    if (__atomic_fetch_add(&mask_logs, 1, __ATOMIC_RELAXED) < 64) {
+        LOG("[kernel] SetThreadCoreMask h=%x entry=%llx ideal=%d core=%d mask=%#llx -> host=%#llx\n",
+            th, (unsigned long long)entry, (int)new_ideal, cur_core,
+            (unsigned long long)new_mask, (unsigned long long)plat_horizon_host_mask(new_mask));
+    }
+    return R_OK;
+}
+
 static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     uint64_t *x = c->x;
     switch (imm) {
@@ -1159,9 +1317,17 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     case 0x07: LOG("ExitProcess\n"); exit(0);
     case 0x08: {  // CreateThread(_, entry, arg, stack_top, prio, core)
-        KThread *t = thread_new(x[1], x[2], x[3], (int)x[4], (int)(int32_t)x[5]);
+        int prio = (int)(int32_t)x[4];
+        int core = (int)(int32_t)x[5];
+        uint64_t allowed = __atomic_load_n(&g_allowed_core_mask, __ATOMIC_ACQUIRE);
+        if (prio < 0 || prio > 63) { x[0] = R_INVALID_PRIORITY; x[1] = 0; break; }
+        if (core == -2) core = g_default_core;
+        if (core < 0 || core >= 64 || !(allowed & (1ull << (unsigned)core))) { x[0] = R_INVALID_CORE_ID; x[1] = 0; break; }
+        KThread *t = thread_new(x[1], x[2], x[3], prio, core);
         t->handle = kernel_new_handle(&t->obj);
-        LOG("[kernel] CreateThread entry=%llx stack=%llx prio=%d -> %x\n", x[1], x[3], (int)x[4], t->handle);
+        LOG("[kernel] CreateThread entry=%llx stack=%llx prio=%d core=%d mask=%#llx -> %x (host=%#llx)\n",
+            x[1], x[3], prio, t->core, (unsigned long long)t->core_mask, t->handle,
+            (unsigned long long)plat_horizon_host_mask(t->core_mask));
         x[0] = R_OK;
         x[1] = t->handle;
         break;
@@ -1199,21 +1365,21 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         x[1] = o ? (uint64_t)((KThread *)o)->prio : 0;
         break;
     }
-    case 0x0D: {  // SetThreadPriority
-        KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
+    case 0x0D:  // SetThreadPriority
+        x[0] = svc_set_thread_priority((uint32_t)x[0], (int32_t)x[1]);
         break;
-    }
     case 0x0E: {  // GetThreadCoreMask(_, _, handle)
-        KObject *o = handle_get((uint32_t)x[2]);
-        x[0] = o ? R_OK : R_INVALID_HANDLE;
-        x[1] = o ? (uint64_t)((KThread *)o)->core : 0;
-        x[2] = 0xF;
+        int32_t ideal = 0;
+        uint64_t mask = 0;
+        x[0] = svc_get_thread_core_mask((uint32_t)x[2], &ideal, &mask);
+        x[1] = (uint64_t)(int64_t)ideal;
+        x[2] = mask;
         break;
     }
-    case 0x0F: x[0] = R_OK; break;  // SetThreadCoreMask
-    case 0x10: x[0] = t_cur->core; break;  // GetCurrentProcessorNumber
+    case 0x0F:  // SetThreadCoreMask(handle, ideal_core, affinity_mask)
+        x[0] = svc_set_thread_core_mask((uint32_t)x[0], (int32_t)x[1], x[2]);
+        break;
+    case 0x10: x[0] = (uint64_t)(uint32_t)__atomic_load_n(&t_cur->core, __ATOMIC_RELAXED); break;  // GetCurrentProcessorNumber
     case 0x11: case 0x12: case 0x17: {  // SignalEvent / ClearEvent / ResetSignal
         pthread_mutex_lock(&g_klock);
         KObject *o = handle_get((uint32_t)x[0]);
@@ -1319,7 +1485,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         uint64_t v = 0;
         uint32_t r = R_OK;
         switch (id0) {
-        case 0: v = 0xF; break;
+        case 0: v = __atomic_load_n(&g_allowed_core_mask, __ATOMIC_ACQUIRE); break;
         case 1: v = 0xFFFFFFFFFFFFFFFFull; break;
         case 2: v = ALIAS_BASE; break;
         case 3: v = ALIAS_SIZE; break;
@@ -1595,6 +1761,8 @@ void kernel_reset(void) {
     heap_size = 0;
     tls_next = TLS_BASE;
     next_thread_id = 0x50;
+    g_allowed_core_mask = 0x7ull;
+    g_default_core = 0;
     g_rt_unwind = 0;
     pthread_mutex_unlock(&g_klock);
 }

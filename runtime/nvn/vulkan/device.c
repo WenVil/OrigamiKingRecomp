@@ -296,11 +296,18 @@ void vk_log_memory(const char *why) {
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(g_vk.vma, b);
     for (uint32_t i = 0; i < mp->memoryHeapCount; i++)
-        LOG("[vk] memory (%s) heap %u %s: %llu MB, budget %llu MB, in use %llu MB, ours %llu MB in %u allocations\n", why, i,
+        LOG("[vk] memory (%s) heap %u %s: %llu MB, budget %llu MB, in use %llu MB, ours %llu MB in %u allocations (%u blocks)\n", why, i,
             mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? "device-local" : "system",
             (unsigned long long)(mp->memoryHeaps[i].size >> 20), (unsigned long long)(b[i].budget >> 20),
             (unsigned long long)(b[i].usage >> 20), (unsigned long long)(b[i].statistics.allocationBytes >> 20),
-            b[i].statistics.allocationCount);
+            b[i].statistics.allocationCount, b[i].statistics.blockCount);
+    VkTexMemStats ts;
+    vk_tex_memory_stats(&ts);
+    LOG("[vk] textures (%s): %d live (%llu MB, evictable %llu MB), evicted %llu (%llu MB), vamm_swept %llu (%llu MB), soft_cap %llu MB\n",
+        why, ts.live_count, (unsigned long long)(ts.live_bytes >> 20), (unsigned long long)(ts.evictable_bytes >> 20),
+        (unsigned long long)ts.evicted_count, (unsigned long long)(ts.evicted_bytes >> 20),
+        (unsigned long long)ts.vamm_swept_count, (unsigned long long)(ts.vamm_swept_bytes >> 20),
+        ts.soft_cap_bytes == UINT64_MAX ? 0ull : (unsigned long long)(ts.soft_cap_bytes >> 20));
 }
 
 // ---- pipeline cache file
@@ -1413,11 +1420,17 @@ void backend_quit(void) {
     rq_stop();
     if (trace) LOG("[vk] quit: stopping the recorder\n");
     rec_quit();  // (what it still had is dropped, not run: no submission or present after this; the queue idle for the wait)
-    if (!g_vk.dev) return;
+    extern void vk_exec_quit(void);
+    if (!g_vk.dev) {
+        vk_exec_quit();
+        return;
+    }
     if (trace) LOG("[vk] quit: waiting for the GPU\n");
     vkDeviceWaitIdle(g_vk.dev);
+    vk_log_memory("quit");
     if (trace) LOG("[vk] quit: saving the pipeline cache\n");
     vk_pipeline_cache_save();
+    vk_exec_quit();
 }
 
 // exit() from any thread: backend_quit (when the window close didn't already), then end the process without the DLL

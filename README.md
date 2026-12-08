@@ -8,10 +8,11 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 
 ## 1. Overview, Public Beta Status & Legal Notice
 
-- **Release Stage:** **`v0.1.0-beta.5` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
-  - **What's New in `v0.1.0-beta.5`:**
-    - **3D Light-Probe Texture Layout Fix:** Fixed `NVNpackagedTextureLayout` `block_height_log2` / `block_depth_log2` nibble decoding and preservation (`runtime/nvn/objects.c`, `runtime/nvn/tegra.c`), resolving pitch-black sky / over-exposed / darkened light-probe lighting artifacts (such as Prairie Picotin).
-    - **P0 GPU Fault, Concurrency & Memory Leak Fixes:** Mutex-protected deferred Vulkan destroy queue (`dead_lock`) with `_Atomic` timeline counters, drained & synchronized `vamm_unmap_sync` across arbitrary VImp spans before `plat_decommit`, expanded `g_cs_tab` to `2048` slots for all 449 Compute shaders, repaired `VK_EXT_device_fault` diagnostics with recent-op ring + BDA reverse lookup, and closed NVN texture/memory-pool/descriptor-pool/NV12 leaks (`GAMELIB_ID` unchanged — existing `lasgame_*.dll` files remain valid without recompilation).
+- **Release Stage:** **`v0.1.0-beta.6` (Public Beta)** — Windows x86-64 / Vulkan native static recompilation.
+  - **What's New in `v0.1.0-beta.6`:**
+    - **Horizon OS Core Affinity, Priority Scheduling & Condvar Specification:** Parsed actual `main.npdm` `AllowedCoreMask` (`0x7`) / `DefaultCore` (`0`) for `svcGetInfo(0)`, mapped Horizon Cores 0–2 onto distinct P-core logical processors with serialized Core-0 guest execution and render CPU sets off Core 0, and fixed timed condition-variable `WAIT_MUTEX` handoff to resolve long-session AngelScript GC/script concurrency races (`runtime/kernel.c`, `runtime/main.c`, `runtime/platform/windows.c`).
+    - **Descriptor Pool, Dynamic Hash Table & Non-Zelda Hardening:** Fixed concurrent descriptor-pool double-free/UAF under async `rqueue` with O(1) `DescPoolReg` slot reuse, upgraded `prog_tab`/`pipe_tab`/`g_cs_tab` to dynamically resizing open-addressing hash tables (`PtrHashTab`), and removed Zelda-specific `4x` heap scaling / hardcoded AOC base ID leakage (`runtime/nvn/objects.c`, `runtime/nvn/vulkan/exec_p0.h`, `runtime/hle/heaps.c`, `runtime/services/misc.c`).
+    - **`TexBackend` VRAM Budget LRU Eviction & `views_forget` / `vc_tab` Optimization:** Added `VK_EXT_memory_budget`-aware dynamic texture soft caps with safe frame-boundary LRU eviction of cold CPU-uploaded textures (preserving all GPU-written targets and active-frame textures, transparent on-demand re-upload, and render-thread VAMM unmap sweeping) plus VMA `blockCount` & texture stats in `[vk] memory`; optimized `views_forget()` to O(k) intrusive lists with conditional `vk_view_gen++`, and fixed `vc_tab` tombstone probe chains with O(1) LRU eviction & submit-boundary reclaim (`GAMELIB_ID` unchanged — existing `lasgame_*.dll` files remain valid without recompilation).
 - **Supported Game Version:** **v1.0.1 only**
   - Title ID: `0100A3900C3E2000`
   - `exefs/main` Build ID: `E74395F066FD8CCB51EC17B39B3DA2C8CF520089` (short prefix: `E74395F066FD8CCB`)
@@ -30,8 +31,8 @@ Windows PC static recompilation port of **Paper Mario: The Origami King** (Ninte
 - **CPU:** x86-64 with **AVX2** support (`-march=x86-64-v3`, verified at startup)
 - **GPU:** Vulkan **1.3** capable graphics card and up-to-date driver (`vulkan-1.dll`)
 
-### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.5-windows.zip`)
-1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.5-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
+### First-Time Player Setup (`OrigamiKingRecomp-v0.1.0-beta.6-windows.zip`)
+1. **Extract** `OrigamiKingRecomp-v0.1.0-beta.6-windows.zip` to a writable directory without non-ASCII characters and outside Windows protected system folders (e.g., avoid `Program Files`).
 2. **Launch** `OrigamiKingRecomp.exe` directly *(no MSYS2, Python, Clang, or external compiler required — frozen `lasgen/` and slimmed `zig/` are bundled; also compatible with RecompLauncher via [`recomplauncher.json`](recomplauncher.json))*.
 3. **Select your game folder** containing the pre-extracted `exefs/` and `romfs/` subdirectories.
 4. **Wait for one-time local static recompilation** to generate and compile `lasgame_E74395F066FD8CCB.dll` on your machine.

@@ -81,7 +81,7 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 }
 #endif
 
-#define LARECOMP_VERSION "v0.1.0-beta.5"
+#define LARECOMP_VERSION "v0.1.0-beta.6"
 extern "C" const char *larecomp_version(void) { return LARECOMP_VERSION; }
 
 extern "C" int g_start_screen;

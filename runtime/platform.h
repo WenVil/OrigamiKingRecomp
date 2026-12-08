@@ -56,6 +56,12 @@ int plat_thread_realtime_check(uint64_t period_ns);  // (the calling thread, aft
                                                      // gone and is set again, -1 can't tell; only macOS looks
 int plat_cpu_count(void);  // logical cores this process may run on (its affinity mask); 0 if unknown
 void plat_thread_guest(int prio);  // a guest thread's host scheduling class from its Switch priority (lower = more urgent)
+// Horizon thread scheduling (runtime/kernel.c): handle == 0 targets the calling thread.
+// Single-core guest_core_mask binds strictly to one host logical CPU so same-core guest threads never run in parallel.
+void plat_thread_set_priority(uintptr_t handle, int prio);
+void plat_thread_set_core_mask(uintptr_t handle, uint64_t guest_core_mask);
+uint64_t plat_horizon_host_mask(uint64_t guest_core_mask);  // host affinity bitmask for guest_core_mask (0 if unsupported)
+uint64_t plat_horizon_render_cpu_set_mask(void);            // host LP mask of PLAT_PERF_RENDER CPU sets (0 if none)
 uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (user + system; diagnostics)
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.

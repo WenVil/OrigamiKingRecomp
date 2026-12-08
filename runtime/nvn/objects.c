@@ -816,18 +816,66 @@ NVN(nvnSamplerCompare) { RET(memcmp(HOST(NvnSamplerDesc, A(0)), HOST(NvnSamplerD
 NVN(nvnSamplerGetDebugID) { RET(A(0)); }
 
 // ================================================================== descriptor pools
-NvnDescPool *g_texture_pools[64], *g_sampler_pools[64];
+// Dynamic registry of live and finalizing-in-flight descriptor pools.
+// Each active pool owns a unique non-zero `guest` address; Finalize (or unfinalized overwrite) immediately clears
+// `d->guest = 0` under g_pool_lock BEFORE enqueuing rq_destroy_desc_pool(d) so a rapid re-Initialize at the same
+// guest address never matches the in-flight pool (preventing double-free / UAF), while keeping `d` visible to
+// pool_entries_forget() until the render thread finishes queued texture destructions ahead of IT_DESTROY_POOL.
+typedef struct {
+    NvnDescPool **items;
+    int count, cap;
+} DescPoolReg;
+static DescPoolReg g_texture_pools, g_sampler_pools;
 // Texture pool registrations (the game's threads) and the emptying of a finalized texture's slots (the render thread
 // when it's on: nvn_texture_destroy) both change entries and pool_refs: this lock keeps them from crossing. (Reads by
 // the translation take no lock: the game doesn't change a slot that queued work still uses before its fence, as on
 // the Switch, and the emptying runs on the translating thread itself.)
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void desc_pool_reg_add_locked(DescPoolReg *reg, NvnDescPool *d) {
+    if (reg->count == reg->cap) {
+        int ncap = reg->cap ? reg->cap * 2 : 64;
+        NvnDescPool **ni = realloc(reg->items, (size_t)ncap * sizeof *ni);
+        if (!ni) FATAL("[nvn] descriptor pool registry out of memory (cap=%d)\n", ncap);
+        reg->items = ni;
+        reg->cap = ncap;
+    }
+    reg->items[reg->count++] = d;
+}
+
+// Detach the single active host pool bound to `guest` by clearing `guest = 0` so no later Init/Finalize can match it.
+static NvnDescPool *desc_pool_detach_guest_locked(DescPoolReg *reg, uint64_t guest) {
+    if (!guest) return NULL;
+    for (int i = reg->count - 1; i >= 0; i--) {
+        if (reg->items[i] && reg->items[i]->guest == guest) {
+            NvnDescPool *d = reg->items[i];
+            d->guest = 0;
+            return d;
+        }
+    }
+    return NULL;
+}
+
+int nvn_desc_pool_registry_count(bool is_sampler) {
+    DescPoolReg *reg = is_sampler ? &g_sampler_pools : &g_texture_pools;
+    pthread_mutex_lock(&g_pool_lock);
+    int n = reg->count;
+    pthread_mutex_unlock(&g_pool_lock);
+    return n;
+}
+
 RT_ON_RESET(desc_pools_reset) {
     pthread_mutex_lock(&g_pool_lock);
-    for (int i = 0; i < 64; i++) {
-        if (g_texture_pools[i]) { free(g_texture_pools[i]->entries); free(g_texture_pools[i]); g_texture_pools[i] = NULL; }
-        if (g_sampler_pools[i]) { free(g_sampler_pools[i]->entries); free(g_sampler_pools[i]); g_sampler_pools[i] = NULL; }
+    for (int i = 0; i < g_texture_pools.count; i++) {
+        if (g_texture_pools.items[i]) { free(g_texture_pools.items[i]->entries); free(g_texture_pools.items[i]); }
     }
+    free(g_texture_pools.items);
+    g_texture_pools = (DescPoolReg){0};
+    for (int i = 0; i < g_sampler_pools.count; i++) {
+        if (g_sampler_pools.items[i]) { free(g_sampler_pools.items[i]->entries); free(g_sampler_pools.items[i]); }
+    }
+    free(g_sampler_pools.items);
+    g_sampler_pools = (DescPoolReg){0};
     pthread_mutex_unlock(&g_pool_lock);
     pthread_mutex_lock(&g_tex_reg_lock);
     for (int i = 0; i < g_tex_reg_cap; i++) {
@@ -839,16 +887,21 @@ RT_ON_RESET(desc_pools_reset) {
     pthread_mutex_unlock(&g_tex_reg_lock);
     pthread_mutex_lock(&g_mempool_lock);
     for (int i = 0; i < g_nmempools; i++) free(g_mempools[i].host);
-    g_nmempools = 0;
+    free(g_mempools);
+    g_mempools = NULL;
+    g_nmempools = g_cap_mempools = 0;
     pthread_mutex_unlock(&g_mempool_lock);
 }
 
 void nvn_desc_pool_destroy(NvnDescPool *d, bool is_sampler) {
     if (!d) return;
-    NvnDescPool **reg = is_sampler ? g_sampler_pools : g_texture_pools;
+    DescPoolReg *reg = is_sampler ? &g_sampler_pools : &g_texture_pools;
     pthread_mutex_lock(&g_pool_lock);
-    for (int i = 0; i < 64; i++) {
-        if (reg[i] == d) reg[i] = NULL;
+    for (int i = reg->count - 1; i >= 0; i--) {
+        if (reg->items[i] == d) {
+            reg->items[i] = reg->items[--reg->count];
+            break;
+        }
     }
     if (!is_sampler && d->entries) {
         NvnTexEntry *ents = (NvnTexEntry *)d->entries;
@@ -861,54 +914,47 @@ void nvn_desc_pool_destroy(NvnDescPool *d, bool is_sampler) {
     free(d);
 }
 
-static NvnDescPool *desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, size_t entry, NvnDescPool **reg, bool is_sampler) {
+static NvnDescPool *desc_pool_init(uint64_t guest, uint64_t pool, uint64_t off, int count, size_t entry,
+                                   DescPoolReg *reg, bool is_sampler) {
+    if (count < 0) count = 0;
     NvnDescPool *d = calloc(1, sizeof *d);
+    if (!d) FATAL("[nvn] descriptor pool out of memory\n");
     d->guest = guest;
     d->addr = HOST(NvnPool, pool)->storage + off;
     d->count = count;
-    d->entries = calloc((size_t)count, entry);
-    NvnDescPool *old = NULL;
+    d->entries = count ? calloc((size_t)count, entry) : NULL;
     pthread_mutex_lock(&g_pool_lock);  // (pool_entries_forget walks the registry)
-    for (int i = 0; i < 64; i++) {
-        if (reg[i] && reg[i]->guest == guest) {
-            old = reg[i];
-            reg[i] = d;
-            break;
-        }
-    }
-    if (!old) {
-        int slot = -1;
-        for (int i = 0; i < 64; i++) if (!reg[i]) { slot = i; break; }
-        if (slot >= 0) reg[slot] = d;
-        else {
-            static int full_warned;
-            if (!full_warned++) LOG("[nvn] descriptor pool registry full (64)\n");
-        }
-    }
+    NvnDescPool *old = desc_pool_detach_guest_locked(reg, guest);
+    desc_pool_reg_add_locked(reg, d);
     pthread_mutex_unlock(&g_pool_lock);
-    if (old) {
-        if (rq_on()) rq_destroy_desc_pool(old, is_sampler);
-        else nvn_desc_pool_destroy(old, is_sampler);
-    }
     SET_HOST(guest, d);
     G(uint64_t, guest, 8) = pool;
     G(uint64_t, guest, 16) = off;
     G(uint32_t, guest, 24) = (uint32_t)count;
+    if (old) {
+        if (rq_on()) rq_destroy_desc_pool(old, is_sampler);
+        else nvn_desc_pool_destroy(old, is_sampler);
+    }
     return d;
 }
 
+static void desc_pool_finalize(uint64_t guest, DescPoolReg *reg, bool is_sampler) {
+    if (!guest) return;
+    pthread_mutex_lock(&g_pool_lock);
+    NvnDescPool *d = desc_pool_detach_guest_locked(reg, guest);
+    pthread_mutex_unlock(&g_pool_lock);
+    SET_HOST(guest, 0);
+    if (!d) return;
+    if (rq_on()) rq_destroy_desc_pool(d, is_sampler);
+    else nvn_desc_pool_destroy(d, is_sampler);
+}
+
 NVN(nvnTexturePoolInitialize) {
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), g_texture_pools, false);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnTexEntry), &g_texture_pools, false);
     RET(1);
 }
 NVN(nvnTexturePoolFinalize) {
-    uint64_t guest = A(0);
-    if (!guest) return;
-    NvnDescPool *d = HOST(NvnDescPool, guest);
-    SET_HOST(guest, 0);
-    if (!d) return;
-    if (rq_on()) rq_destroy_desc_pool(d, false);
-    else nvn_desc_pool_destroy(d, false);
+    desc_pool_finalize(A(0), &g_texture_pools, false);
 }
 NVN(nvnTexturePoolSetDebugLabel) { (void)c; }
 NVN(nvnTexturePoolGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
@@ -939,9 +985,9 @@ static void pool_entries_forget(NvnTexture *t) {
     pthread_mutex_lock(&g_pool_lock);
     if (!t->pool_refs) { pthread_mutex_unlock(&g_pool_lock); return; }
     int n = 0;
-    for (int p = 0; p < 64 && t->pool_refs; p++) {
-        NvnDescPool *d = g_texture_pools[p];
-        if (!d) continue;
+    for (int p = 0; p < g_texture_pools.count && t->pool_refs; p++) {
+        NvnDescPool *d = g_texture_pools.items[p];
+        if (!d || !d->entries) continue;
         NvnTexEntry *ents = (NvnTexEntry *)d->entries;
         for (int i = 0; i < d->count && t->pool_refs; i++)
             if (ents[i].tex == t) {
@@ -970,17 +1016,11 @@ NVN(nvnTexturePoolRegisterTexture) { register_texture(c); }
 NVN(nvnTexturePoolRegisterImage) { register_texture(c); }
 
 NVN(nvnSamplerPoolInitialize) {
-    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools, true);
+    desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), &g_sampler_pools, true);
     RET(1);
 }
 NVN(nvnSamplerPoolFinalize) {
-    uint64_t guest = A(0);
-    if (!guest) return;
-    NvnDescPool *d = HOST(NvnDescPool, guest);
-    SET_HOST(guest, 0);
-    if (!d) return;
-    if (rq_on()) rq_destroy_desc_pool(d, true);
-    else nvn_desc_pool_destroy(d, true);
+    desc_pool_finalize(A(0), &g_sampler_pools, true);
 }
 NVN(nvnSamplerPoolSetDebugLabel) { (void)c; }
 NVN(nvnSamplerPoolGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
@@ -998,6 +1038,7 @@ NVN(nvnSamplerPoolRegisterSamplerBuilder) {
 }
 
 NvnDescPool *nvn_find_pool(NvnDescPool **reg, uint64_t guest_pool) {
+    (void)reg;
     return guest_pool ? HOST(NvnDescPool, guest_pool) : NULL;
 }
 

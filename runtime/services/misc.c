@@ -41,7 +41,12 @@ SERVICE("aoc:u", aoc_u) {
     switch (req->cmd) {
     case 2: OUT(uint32_t, 0) = 0; resp_size(resp, 4); break;   // CountAddOnContent
     case 3: OUT(uint32_t, 0) = 0; resp_size(resp, 4); break;   // ListAddOnContent
-    case 5: OUT(uint64_t, 0) = 0x01006BB00C6F1000ull; resp_size(resp, 8); break;  // GetAddOnContentBaseId
+    case 5: {  // GetAddOnContentBaseId: return actual NPDM ProgramId (neutral fallback when no NPDM loaded)
+        uint64_t pid = kernel_program_id();
+        OUT(uint64_t, 0) = pid ? pid : 0x0100000000000000ull;
+        resp_size(resp, 8);
+        break;
+    }
     case 8: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
     default: ok_logger(s, req, resp);
     }

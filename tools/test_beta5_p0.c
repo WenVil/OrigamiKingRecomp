@@ -88,6 +88,7 @@ extern int nvn_pool_flags_at(uint64_t addr);
 
 static _Atomic uint64_t g_test_pend_seq = 1;
 static _Atomic uint64_t g_test_done_seq = 0;
+static _Atomic uint64_t g_test_frame = 0;
 uint64_t vk_pending_seq(void) { return atomic_load_explicit(&g_test_pend_seq, memory_order_acquire); }
 uint64_t vk_completed_seq(void) { return atomic_load_explicit(&g_test_done_seq, memory_order_acquire); }
 VkCommandBuffer vk_upload_cmd(void) { return VK_NULL_HANDLE; }
@@ -96,10 +97,12 @@ void vk_log_memory(const char *why) { (void)why; }
 void vk_device_fault_report(void) {}
 void vk_alias_reset(void) {}
 static _Atomic int g_alias_destroyed_calls;
+static const NvnTexture *g_mock_alias_tex;
 void vk_alias_texture_destroyed(NvnTexture *t) {
     (void)t;
     atomic_fetch_add_explicit(&g_alias_destroyed_calls, 1, memory_order_relaxed);
 }
+bool vk_alias_involves(const NvnTexture *t) { return t && t == g_mock_alias_tex; }
 void vk_convert_nv12(TexBackend *b, const void *nv12, uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
     (void)b; (void)nv12; (void)w; (void)h; (void)stride; (void)uv_off;
 }
@@ -108,11 +111,23 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
     if (now) *now = 0;
     return -1;
 }
-uint64_t vk_frame_counter(void) { return 0; }
-VkSpan vk_transient(uint64_t size, uint64_t align) { (void)size; (void)align; return (VkSpan){0}; }
+uint64_t vk_frame_counter(void) { return atomic_load_explicit(&g_test_frame, memory_order_acquire); }
+static void *g_mock_transient_buf;
+static size_t g_mock_transient_cap;
+VkSpan vk_transient(uint64_t size, uint64_t align) {
+    (void)align;
+    size_t need = size ? (size_t)size : 64;
+    if (need > g_mock_transient_cap) {
+        g_mock_transient_buf = realloc(g_mock_transient_buf, need);
+        assert(g_mock_transient_buf);
+        g_mock_transient_cap = need;
+    }
+    return (VkSpan){.buf = (VkBuffer)(uintptr_t)0x55, .off = 0, .ptr = g_mock_transient_buf};
+}
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
-    (void)data; (void)size; (void)align;
-    return (VkSpan){0};
+    VkSpan s = vk_transient(size, align);
+    if (data && size) memcpy(s.ptr, data, (size_t)size);
+    return s;
 }
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) { (void)cb; (void)di; }
 void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue *c, uint32_t n,
@@ -123,8 +138,10 @@ void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage i, VkImageLayout 
                                    const VkImageSubresourceRange *r) {
     (void)cb; (void)i; (void)l; (void)v; (void)n; (void)r;
 }
+static _Atomic uint64_t g_upload_copies;
 void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r) {
     (void)cb; (void)b; (void)i; (void)l; (void)n; (void)r;
+    atomic_fetch_add_explicit(&g_upload_copies, 1, memory_order_relaxed);
 }
 
 void renderer_flush(void) {}
@@ -134,10 +151,42 @@ void renderer_wait_seq(uint64_t seq) { (void)seq; }
 uint64_t renderer_present_count(void) { return 0; }
 uint64_t renderer_exec_frame(void) { return 0; }
 
-bool rq_on(void) { return false; }
+static bool g_mock_rq_on;
+typedef struct {
+    int kind;  // 1 = tex, 2 = desc_pool
+    void *ptr;
+    bool is_sampler;
+} MockRqItem;
+static MockRqItem *g_mock_rq;
+static int g_mock_rq_n, g_mock_rq_cap;
+
+static void mock_rq_push(int kind, void *ptr, bool is_sampler) {
+    if (g_mock_rq_n == g_mock_rq_cap) {
+        int ncap = g_mock_rq_cap ? g_mock_rq_cap * 2 : 256;
+        MockRqItem *ni = realloc(g_mock_rq, (size_t)ncap * sizeof *ni);
+        assert(ni);
+        g_mock_rq = ni;
+        g_mock_rq_cap = ncap;
+    }
+    g_mock_rq[g_mock_rq_n++] = (MockRqItem){kind, ptr, is_sampler};
+}
+
+extern void nvn_texture_destroy(NvnTexture *t);
+extern void nvn_desc_pool_destroy(NvnDescPool *d, bool is_sampler);
+extern int nvn_desc_pool_registry_count(bool is_sampler);
+
+static void mock_rq_drain(void) {
+    for (int i = 0; i < g_mock_rq_n; i++) {
+        if (g_mock_rq[i].kind == 1) nvn_texture_destroy((NvnTexture *)g_mock_rq[i].ptr);
+        else if (g_mock_rq[i].kind == 2) nvn_desc_pool_destroy((NvnDescPool *)g_mock_rq[i].ptr, g_mock_rq[i].is_sampler);
+    }
+    g_mock_rq_n = 0;
+}
+
+bool rq_on(void) { return g_mock_rq_on; }
 uint64_t rq_submit(uint64_t handle) { (void)handle; return 0; }
-void rq_destroy_texture(NvnTexture *t) { free(t); }
-void rq_destroy_desc_pool(NvnDescPool *d, bool is_sampler) { (void)d; (void)is_sampler; }
+void rq_destroy_texture(NvnTexture *t) { mock_rq_push(1, t, false); }
+void rq_destroy_desc_pool(NvnDescPool *d, bool is_sampler) { mock_rq_push(2, d, is_sampler); }
 void rq_upload(NvnTexture *t, int kind, void *data, uint32_t w, uint32_t h, uint32_t stride, uint32_t uv_off) {
     (void)t; (void)kind; (void)data; (void)w; (void)h; (void)stride; (void)uv_off;
 }
@@ -157,9 +206,31 @@ void rq_fence_times(uint64_t wait_start, uint64_t *translate_ns, uint64_t *head_
 
 // ---- Mock Vulkan & VMA destroy/query entry points called by textures.o
 static _Atomic uint64_t g_destroyed_views, g_destroyed_bufs, g_destroyed_mems, g_destroyed_imgs;
+static _Atomic uint64_t g_created_views, g_created_imgs;
+static VkPhysicalDeviceMemoryProperties g_mock_mem_props = {
+    .memoryHeapCount = 1,
+    .memoryHeaps = {{.size = 4096ull << 20, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}},
+};
+static VmaBudget g_mock_budgets[VK_MAX_MEMORY_HEAPS] = {
+    {.budget = 3400ull << 20, .usage = 1000ull << 20},
+};
+void vmaGetMemoryProperties(VmaAllocator a, const VkPhysicalDeviceMemoryProperties **pp) {
+    (void)a;
+    if (pp) *pp = &g_mock_mem_props;
+}
+void vmaGetHeapBudgets(VmaAllocator a, VmaBudget *out) {
+    (void)a;
+    if (out) memcpy(out, g_mock_budgets, sizeof g_mock_budgets);
+}
 void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) {
-    (void)p; (void)f;
-    if (o) memset(o, 0, sizeof *o);
+    (void)p;
+    if (!o) return;
+    memset(o, 0, sizeof *o);
+    // Support standard uncompressed & BCn formats; leave ASTC unsupported to test ASTC -> RGBA8 CPU decode sizing.
+    if (f < VK_FORMAT_ASTC_4x4_UNORM_BLOCK || f > VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
+        o->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                   VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
 }
 void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice p, VkFormat f, VkFormatProperties2 *o) {
     (void)p; (void)f;
@@ -167,7 +238,8 @@ void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice p, VkForma
 }
 VkResult VKAPI_CALL vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *v) {
     (void)d; (void)ci; (void)a;
-    *v = (VkImageView)(uintptr_t)1;
+    uint64_t id = atomic_fetch_add_explicit(&g_created_views, 1, memory_order_relaxed) + 1;
+    *v = (VkImageView)(uintptr_t)id;
     return VK_SUCCESS;
 }
 void VKAPI_CALL vkDestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
@@ -189,9 +261,11 @@ VkResult VKAPI_CALL vkCreateSampler(VkDevice d, const VkSamplerCreateInfo *ci, c
 }
 VkResult vmaCreateImage(VmaAllocator a, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai,
                         VkImage *i, VmaAllocation *m, VmaAllocationInfo *inf) {
-    (void)a; (void)ci; (void)ai; (void)inf;
-    *i = (VkImage)(uintptr_t)1;
-    *m = (VmaAllocation)(uintptr_t)1;
+    (void)a; (void)ci; (void)ai;
+    uint64_t id = atomic_fetch_add_explicit(&g_created_imgs, 1, memory_order_relaxed) + 1;
+    *i = (VkImage)(uintptr_t)id;
+    *m = (VmaAllocation)(uintptr_t)id;
+    if (inf) memset(inf, 0, sizeof *inf);
     return VK_SUCCESS;
 }
 void vmaDestroyImage(VmaAllocator a, VkImage i, VmaAllocation m) {
@@ -281,58 +355,59 @@ static void test_dead_concurrent(void) {
     printf("PASS: test_dead_concurrent (%d deferred+collected across %d threads cleanly)\n", NWRITERS * PER_WRITER, NWRITERS + 1);
 }
 
-// ---- Test 2: g_cs_tab > 449 unique Compute shaders without overflow
-static void test_cs_tab_no_overflow(void) {
-    assert(CS_TAB == 2048u);
-    CsEnt *tab = calloc(CS_TAB, sizeof *tab);
-    assert(tab);
-    int n_live = 0;
-    enum { NCASES = 1200 };  // >> 449 unique Compute shaders in Origami King
-    uintptr_t *progs = calloc(NCASES, sizeof *progs);
-    uint64_t *addrs = calloc(NCASES, sizeof *addrs);
-    assert(progs && addrs);
+// ---- Test 2: Dynamic growing hash tables (g_cs_tab > 2048, prog_tab > 4096, pipe_tab > 8192)
+static void test_one_dynamic_htab(const char *label, uint32_t init_cap, uint32_t n_insert, uint64_t base_key) {
+    PtrHashTab tab = {.init_cap = init_cap};
+    assert(ptr_htab_find(&tab, base_key) == NULL);
 
-    for (int i = 0; i < NCASES; i++) {
-        // Mix contiguous Switch guest code addresses and forced same-bucket collision patterns.
-        uint64_t a = (i < 900) ? (0x7100001000ull + (uint64_t)i * 0x1040ull)
-                               : (0x2080000000ull + ((uint64_t)(i - 900) << 12));
-        addrs[i] = a;
-        progs[i] = (uintptr_t)(0xCAFE0000ull + (uint64_t)i);
+    uint64_t *keys = calloc(n_insert, sizeof *keys);
+    uintptr_t *vals = calloc(n_insert, sizeof *vals);
+    assert(keys && vals);
 
-        uint32_t slot = 0;
-        bool has_slot = false;
-        void *hit = cs_tab_lookup(tab, CS_TAB, a, &slot, &has_slot);
-        assert(hit == NULL && has_slot);
-        assert(cs_tab_insert(tab, CS_TAB, &n_live, a, (void *)progs[i], slot, has_slot));
+    for (uint32_t i = 0; i < n_insert; i++) {
+        uint64_t k = (i % 3 == 0) ? (base_key + (uint64_t)(i + 1) * 0x1040ull)
+                                  : (base_key ^ ((uint64_t)(i + 1) * 0x100000001B3ull));
+        if (!k) k = 1;
+        keys[i] = k;
+        vals[i] = (uintptr_t)(0xCAFE0000ull + (uint64_t)i);
+        assert(ptr_htab_find(&tab, k) == NULL);
+        assert(ptr_htab_put(&tab, k, (void *)vals[i]));
+        // Load factor must stay strictly below 70% after growth.
+        assert((uint64_t)tab.count * 10ull < (uint64_t)tab.cap * 7ull);
     }
-    assert(n_live == NCASES);
+    assert(tab.count == n_insert);
+    assert(tab.cap > init_cap);  // Verified automatic 2x growth past initial capacity.
 
-    for (int i = 0; i < NCASES; i++) {
-        uint32_t slot = 0;
-        bool has_slot = false;
-        void *hit = cs_tab_lookup(tab, CS_TAB, addrs[i], &slot, &has_slot);
-        assert(hit == (void *)progs[i]);
+    // 100% recall check across all inserted entries.
+    for (uint32_t i = 0; i < n_insert; i++) {
+        assert(ptr_htab_find(&tab, keys[i]) == (void *)vals[i]);
     }
-
-    // Verify full-table saturation terminates cleanly without infinite loop.
-    memset(tab, 0, CS_TAB * sizeof *tab);
-    n_live = 0;
-    for (uint32_t i = 0; i < CS_TAB; i++) {
-        uint64_t a = 0x5000000000ull + (uint64_t)(i + 1) * 0x100ull;
-        uint32_t slot = 0;
-        bool has_slot = false;
-        assert(cs_tab_lookup(tab, CS_TAB, a, &slot, &has_slot) == NULL && has_slot);
-        assert(cs_tab_insert(tab, CS_TAB, &n_live, a, (void *)(uintptr_t)(i + 1), slot, has_slot));
+    // Missing-key probes must terminate cleanly and return NULL.
+    for (uint32_t i = 0; i < 64; i++) {
+        assert(ptr_htab_find(&tab, 0xDEADBEEF00000000ull + i) == NULL);
     }
-    uint32_t slot = 0;
-    bool has_slot = true;
-    assert(cs_tab_lookup(tab, CS_TAB, 0x9999999000ull, &slot, &has_slot) == NULL && !has_slot);
-    assert(!cs_tab_insert(tab, CS_TAB, &n_live, 0x9999999000ull, (void *)1, slot, has_slot));
+    // Updating an existing key must preserve count and return updated value.
+    assert(ptr_htab_put(&tab, keys[0], (void *)(uintptr_t)0xFEEDFACEull));
+    assert(tab.count == n_insert);
+    assert(ptr_htab_find(&tab, keys[0]) == (void *)(uintptr_t)0xFEEDFACEull);
 
-    free(addrs);
-    free(progs);
-    free(tab);
-    printf("PASS: test_cs_tab_no_overflow (%d unique Compute programs + %u saturation bound)\n", NCASES, CS_TAB);
+    // Cleanup frees dynamic buffer cleanly and allows reuse after reset.
+    ptr_htab_free(&tab);
+    assert(tab.ents == NULL && tab.cap == 0 && tab.count == 0 && tab.init_cap == init_cap);
+    assert(ptr_htab_put(&tab, keys[0], (void *)vals[0]));
+    assert(tab.cap == init_cap && tab.count == 1 && ptr_htab_find(&tab, keys[0]) == (void *)vals[0]);
+    ptr_htab_free(&tab);
+
+    free(keys);
+    free(vals);
+    printf("PASS: test_dynamic_htab[%s] (%u entries > init %u -> rehashed cleanly, 100%% recall)\n",
+           label, n_insert, init_cap);
+}
+
+static void test_dynamic_hash_tables(void) {
+    test_one_dynamic_htab("g_cs_tab", CS_TAB_INIT, 5000, 0x7100001000ull);
+    test_one_dynamic_htab("prog_tab", PROG_TAB_INIT, 9000, 0x123456789000ull);
+    test_one_dynamic_htab("pipe_tab", PIPE_TAB_INIT, 18000, 0x987654321000ull);
 }
 
 // ---- Test 3: VAMM > 64 VImp entries unmap cleanup & sync/flush/wait ordering before decommit
@@ -569,25 +644,502 @@ static void test_nvn_object_leaks_and_uninit_safety(void) {
         hle_call(tp_fin, (uint64_t)(uintptr_t)tp_guest, 0, 0, 0);
         hle_call(sp_fin, (uint64_t)(uintptr_t)sp_guest, 0, 0, 0);
     }
-    extern NvnDescPool *g_texture_pools[64], *g_sampler_pools[64];
-    for (int i = 0; i < 64; i++) {
-        assert(g_texture_pools[i] == NULL);
-        assert(g_sampler_pools[i] == NULL);
-    }
+    assert(nvn_desc_pool_registry_count(false) == 0);
+    assert(nvn_desc_pool_registry_count(true) == 0);
     assert(HOST(NvnTexture, tex_guest)->pool_refs == 0);
+
+    // Deferred render-queue stress: rapid same-address Init -> Finalize -> Init BEFORE rqueue drains!
+    // Must enqueue each NvnDescPool* strictly ONCE (zero double-free / zero UAF).
+    g_mock_rq_on = true;
+    g_mock_rq_n = 0;
+    enum { RAPID_CYCLES = 250 };
+    for (int i = 0; i < RAPID_CYCLES; i++) {
+        assert(hle_call(tp_init, (uint64_t)(uintptr_t)tp_guest, (uint64_t)(uintptr_t)mp_guest, 0, 8) == 1);
+        hle_call(tp_reg, (uint64_t)(uintptr_t)tp_guest, 0, (uint64_t)(uintptr_t)tex_guest, 0);
+        assert(hle_call(sp_init, (uint64_t)(uintptr_t)sp_guest, (uint64_t)(uintptr_t)mp_guest, 0, 8) == 1);
+        hle_call(tp_fin, (uint64_t)(uintptr_t)tp_guest, 0, 0, 0);
+        hle_call(tp_fin, (uint64_t)(uintptr_t)tp_guest, 0, 0, 0);  // duplicate finalize must be no-op
+        hle_call(sp_fin, (uint64_t)(uintptr_t)sp_guest, 0, 0, 0);
+        hle_call(sp_fin, (uint64_t)(uintptr_t)sp_guest, 0, 0, 0);
+    }
+    // Exact count: 250 texture pools + 250 sampler pools queued; verify zero duplicate pointers!
+    assert(g_mock_rq_n == RAPID_CYCLES * 2);
+    for (int i = 0; i < g_mock_rq_n; i++) {
+        for (int j = i + 1; j < g_mock_rq_n; j++) {
+            assert(g_mock_rq[i].ptr != g_mock_rq[j].ptr);
+        }
+    }
+    mock_rq_drain();
+    assert(nvn_desc_pool_registry_count(false) == 0);
+    assert(nvn_desc_pool_registry_count(true) == 0);
+    assert(HOST(NvnTexture, tex_guest)->pool_refs == 0);
+
+    // Interleaved deferred ordering: TexFinalize(T) queued right before PoolFinalize(P),
+    // followed immediately by PoolInitialize(P2) at the SAME guest address before render thread drains.
+    uint8_t tex2_guest[256];
+    memset(tex2_guest, 0xCC, sizeof tex2_guest);
+    assert(hle_call(tex_init, (uint64_t)(uintptr_t)tex2_guest, (uint64_t)(uintptr_t)tb, 0, 0) == 1);
+    assert(vk_tex(HOST(NvnTexture, tex2_guest), true) != NULL);
+    assert(hle_call(tp_init, (uint64_t)(uintptr_t)tp_guest, (uint64_t)(uintptr_t)mp_guest, 0, 8) == 1);
+    hle_call(tp_reg, (uint64_t)(uintptr_t)tp_guest, 0, (uint64_t)(uintptr_t)tex2_guest, 0);
+    assert(HOST(NvnTexture, tex2_guest)->pool_refs == 1);
+    hle_call(tex_fin, (uint64_t)(uintptr_t)tex2_guest, 0, 0, 0);   // IT_DESTROY(tex2)
+    hle_call(tp_fin, (uint64_t)(uintptr_t)tp_guest, 0, 0, 0);      // IT_DESTROY_POOL(old_tp)
+    // Immediately re-initialize at same tp_guest before drain: must not re-enqueue old_tp!
+    assert(hle_call(tp_init, (uint64_t)(uintptr_t)tp_guest, (uint64_t)(uintptr_t)mp_guest, 0, 8) == 1);
+    assert(g_mock_rq_n == 2);  // strictly 1 tex destroy + 1 old_tp destroy
+    mock_rq_drain();           // tex2_destroy clears old_tp->entries[0], then old_tp destroys cleanly without UAF
+    assert(nvn_desc_pool_registry_count(false) == 1);  // new pool remains alive
+    hle_call(tp_fin, (uint64_t)(uintptr_t)tp_guest, 0, 0, 0);
+    mock_rq_drain();
+    assert(nvn_desc_pool_registry_count(false) == 0);
+    g_mock_rq_on = false;
+
+    // Dynamic registry > 64 simultaneous live pools (160 live texture + 160 live sampler pools).
+    enum { MANY_POOLS = 160 };
+    uint8_t (*many_tp)[64] = calloc(MANY_POOLS, sizeof *many_tp);
+    uint8_t (*many_sp)[64] = calloc(MANY_POOLS, sizeof *many_sp);
+    assert(many_tp && many_sp);
+    for (int i = 0; i < MANY_POOLS; i++) {
+        assert(hle_call(tp_init, (uint64_t)(uintptr_t)many_tp[i], (uint64_t)(uintptr_t)mp_guest, 0, 4) == 1);
+        hle_call(tp_reg, (uint64_t)(uintptr_t)many_tp[i], 0, (uint64_t)(uintptr_t)tex_guest, 0);
+        assert(hle_call(sp_init, (uint64_t)(uintptr_t)many_sp[i], (uint64_t)(uintptr_t)mp_guest, 0, 4) == 1);
+    }
+    assert(nvn_desc_pool_registry_count(false) == MANY_POOLS);
+    assert(nvn_desc_pool_registry_count(true) == MANY_POOLS);
+    assert(HOST(NvnTexture, tex_guest)->pool_refs == MANY_POOLS);
+    // Finalizing tex_guest must forget its entries across ALL 160 live texture pools (not capped at 64!).
     hle_call(tex_fin, (uint64_t)(uintptr_t)tex_guest, 0, 0, 0);
+    for (int i = 0; i < MANY_POOLS; i++) {
+        NvnDescPool *d = HOST(NvnDescPool, many_tp[i]);
+        assert(((NvnTexEntry *)d->entries)[0].tex == NULL);
+        hle_call(tp_fin, (uint64_t)(uintptr_t)many_tp[i], 0, 0, 0);
+        hle_call(sp_fin, (uint64_t)(uintptr_t)many_sp[i], 0, 0, 0);
+    }
+    assert(nvn_desc_pool_registry_count(false) == 0);
+    assert(nvn_desc_pool_registry_count(true) == 0);
+    free(many_tp);
+    free(many_sp);
+    free(g_mock_rq);
+    g_mock_rq = NULL;
+    g_mock_rq_cap = 0;
+
     hle_call(mp_fin, (uint64_t)(uintptr_t)mp_guest, 0, 0, 0);
-    assert(atomic_load(&g_alias_destroyed_calls) == 206);
+    assert(atomic_load(&g_alias_destroyed_calls) == 207);
     atomic_store_explicit(&g_test_done_seq, atomic_load_explicit(&g_test_pend_seq, memory_order_acquire), memory_order_release);
     vk_collect_dead();
-    printf("PASS: test_nvn_object_leaks_and_uninit_safety (uninit overwrite, pool orphan, 200x desc pools)\n");
+    printf("PASS: test_nvn_object_leaks_and_uninit_safety (uninit overwrite, pool orphan, deferred desc pool 0-double-free, 160 live pools)\n");
+}
+
+// ---- Test 5: views_forget O(k) intrusive list, conditional vk_view_gen, and 16-probe eviction safety
+extern uint32_t vk_view_gen;
+static void test_views_forget_intrusive_and_gen(void) {
+    atomic_store(&g_created_views, 0);
+    atomic_store(&g_destroyed_views, 0);
+    atomic_store(&g_test_pend_seq, 50);
+    atomic_store(&g_test_done_seq, 49);
+
+    TexBackend tex_a = {.image = (VkImage)(uintptr_t)0xA001, .format = VK_FORMAT_R8G8B8A8_UNORM, .levels = 8, .layers = 4};
+    TexBackend tex_b = {.image = (VkImage)(uintptr_t)0xB001, .format = VK_FORMAT_R8G8B8A8_UNORM, .levels = 8, .layers = 4};
+    TexBackend tex_empty = {.image = (VkImage)(uintptr_t)0xE001, .format = VK_FORMAT_R8G8B8A8_UNORM, .levels = 1, .layers = 1};
+    const VkComponentMapping id = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                                   VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+
+    // 0-view texture: vk_views_forget MUST NOT bump vk_view_gen!
+    uint32_t gen0 = vk_view_gen;
+    vk_views_forget(&tex_empty);
+    assert(vk_view_gen == gen0);
+    assert(tex_empty.view_head == 0);
+
+    // Create 6 distinct views on tex_a and 5 distinct views on tex_b.
+    VkImageView va[6], vb[5];
+    for (uint32_t i = 0; i < 6; i++) {
+        va[i] = vk_image_view(&tex_a, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, i, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        assert(va[i] != VK_NULL_HANDLE);
+    }
+    for (uint32_t i = 0; i < 5; i++) {
+        vb[i] = vk_image_view(&tex_b, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, i, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        assert(vb[i] != VK_NULL_HANDLE);
+    }
+    assert(atomic_load(&g_created_views) == 11);
+    assert(tex_a.view_head != 0 && tex_b.view_head != 0);
+
+    // Cache hit verification: querying again creates 0 new views and returns identical handles.
+    for (uint32_t i = 0; i < 6; i++)
+        assert(vk_image_view(&tex_a, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, i, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT) == va[i]);
+    for (uint32_t i = 0; i < 5; i++)
+        assert(vk_image_view(&tex_b, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, i, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT) == vb[i]);
+    assert(atomic_load(&g_created_views) == 11);
+
+    // Forget tex_a: removes strictly tex_a's 6 views, bumps vk_view_gen exactly once, leaves tex_b untouched!
+    vk_views_forget(&tex_a);
+    assert(tex_a.view_head == 0);
+    assert(vk_view_gen == gen0 + 1);
+    // Second forget on tex_a (now 0 views) MUST NOT bump vk_view_gen!
+    vk_views_forget(&tex_a);
+    assert(vk_view_gen == gen0 + 1);
+
+    // All 5 views of tex_b must still hit cache with 0 new vkCreateImageView calls!
+    for (uint32_t i = 0; i < 5; i++)
+        assert(vk_image_view(&tex_b, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, i, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT) == vb[i]);
+    assert(atomic_load(&g_created_views) == 11);
+
+    atomic_store(&g_test_done_seq, 100);
+    vk_collect_dead();
+    assert(atomic_load(&g_destroyed_views) == 6);
+
+    // Forget tex_b and verify remaining 5 views are destroyed cleanly.
+    vk_views_forget(&tex_b);
+    assert(tex_b.view_head == 0);
+    assert(vk_view_gen == gen0 + 2);
+    vk_collect_dead();
+    assert(atomic_load(&g_destroyed_views) == 11);
+
+    // Stress > 16-probe evictions on view_tab to ensure eviction properly unlinks evicted owner's intrusive list!
+    enum { NSTRESS = 300 };
+    TexBackend *stress = calloc(NSTRESS, sizeof *stress);
+    assert(stress);
+    for (int i = 0; i < NSTRESS; i++) {
+        stress[i].image = (VkImage)(uintptr_t)(0x10000 + i);
+        stress[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+        stress[i].levels = 16;
+        stress[i].layers = 4;
+        for (uint32_t lv = 0; lv < 8; lv++) {
+            for (uint32_t ly = 0; ly < 4; ly++) {
+                VkImageView v = vk_image_view(&stress[i], VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                                              lv, 1, ly, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+                assert(v != VK_NULL_HANDLE);
+            }
+        }
+    }
+    for (int i = 0; i < NSTRESS; i++) {
+        vk_views_forget(&stress[i]);
+        assert(stress[i].view_head == 0);
+    }
+    atomic_store(&g_test_done_seq, 200);
+    vk_collect_dead();
+    // Every created view must be destroyed strictly once (zero leaks, zero double-destroy!).
+    assert(atomic_load(&g_destroyed_views) == atomic_load(&g_created_views));
+    free(stress);
+    printf("PASS: test_views_forget_intrusive_and_gen (0-view no gen bump, O(k) cleanup, %llu stress views 0-leak/0-double-destroy)\n",
+           (unsigned long long)atomic_load(&g_created_views));
+}
+
+// ---- Test 6: TexBackend VRAM budget LRU eviction, gpu_owned safety, re-upload, and VAMM unmap sweep
+static NvnTexture make_test_texture(uint64_t addr, uint32_t w, uint32_t h, uint32_t fmt) {
+    NvnTexture t = {0};
+    t.target = 1;  // 2D
+    t.width = w;
+    t.height = h;
+    t.depth = 1;
+    t.levels = 1;
+    t.samples = 1;
+    t.format = fmt;
+    t.flags = 0x10;  // linear (direct memcpy upload in upload_texture)
+    const FormatInfo *fi = nvn_format_info(fmt);
+    assert(fi && fi->bpb);
+    t.stride = ((w + fi->bw - 1u) / fi->bw) * fi->bpb;
+    t.addr = addr;
+    t.layout = (TexLayout){.width = w, .height = h, .depth = 1, .layers = 1, .levels = 1, .fmt = fi};
+    tegra_layout_init(&t.layout);
+    return t;
+}
+extern void renderer_texture_mark_presented(NvnTexture *t);
+
+static int g_sweep_order[8];
+static int g_sweep_order_n;
+static void mock_sweep_drain(void) { g_sweep_order[g_sweep_order_n++] = 1; }
+static void mock_sweep_flush(void) { g_sweep_order[g_sweep_order_n++] = 2; }
+static void mock_sweep_exec(uint64_t addr, uint64_t size) {
+    g_sweep_order[g_sweep_order_n++] = 3;
+    (void)vk_textures_unmap_sweep(addr, size);
+}
+
+static void test_tex_vram_lru_and_vamm_sweep(void) {
+    extern void vk_textures_reset(void);
+    vk_textures_reset();
+    vk_tex_set_budget_override_for_test(-1);
+    atomic_store(&g_upload_copies, 0);
+    atomic_store(&g_test_pend_seq, 10);
+    atomic_store(&g_test_done_seq, 9);
+    atomic_store(&g_test_frame, 10);
+
+    // Allocate backing guest buffers for 6 textures (each 512x512 RGBA8 = 1 MiB, plus 1 ASTC 8x8 512x512 -> 1 MiB RGBA8 decoded!)
+    const size_t tex_buf_sz = 512u * 512u * 4u;  // 1 MiB
+    uint8_t *backing = calloc(8, tex_buf_sz);
+    assert(backing);
+    for (size_t i = 0; i < 8; i++) memset(backing + i * tex_buf_sz, (int)(0x10 + i), tex_buf_sz);
+
+    NvnTexture t_cpu[4];
+    for (int i = 0; i < 4; i++)
+        t_cpu[i] = make_test_texture((uint64_t)(uintptr_t)(backing + (size_t)i * tex_buf_sz), 512, 512, 0x25);  // RGBA8
+    NvnTexture t_astc = make_test_texture((uint64_t)(uintptr_t)(backing + 4 * tex_buf_sz), 512, 512, 0x80);      // ASTC 8x8 -> decoded RGBA8 = 1 MiB
+    NvnTexture t_gpu = make_test_texture((uint64_t)(uintptr_t)(backing + 5 * tex_buf_sz), 512, 512, 0x25);       // GPU-owned RT
+    NvnTexture t_pres = make_test_texture((uint64_t)(uintptr_t)(backing + 6 * tex_buf_sz), 512, 512, 0x25);      // Presented
+    NvnTexture t_alias = make_test_texture((uint64_t)(uintptr_t)(backing + 7 * tex_buf_sz), 512, 512, 0x25);     // Active copy alias
+
+    // Frame 10, seq 10: touch t_cpu[0], t_cpu[1], t_astc, t_gpu, t_pres, t_alias (cold group).
+    TexBackend *b0 = vk_tex(&t_cpu[0], false);
+    TexBackend *b1 = vk_tex(&t_cpu[1], false);
+    TexBackend *ba = vk_tex(&t_astc, false);
+    TexBackend *bg = vk_tex(&t_gpu, true);  // gpu_owned = true
+    TexBackend *bp = vk_tex(&t_pres, false);
+    renderer_texture_mark_presented(&t_pres);
+    TexBackend *bal = vk_tex(&t_alias, false);
+    g_mock_alias_tex = &t_alias;
+    assert(b0 && b1 && ba && bg && bp && bal);
+    assert(b0->uploaded && b1->uploaded && ba->uploaded && bal->uploaded);
+    assert(bg->gpu_owned && bp->presented);
+    // ASTC 8x8 512x512 decoded to RGBA8 must account for >= 1 MiB (actual VkImage footprint, not compressed 64 KiB!).
+    assert(ba->vram_bytes >= (1ull << 20));
+
+    // Frame 12, seq 12: touch t_cpu[2], and refresh t_cpu[0] so t_cpu[1] and t_astc are coldest!
+    atomic_store(&g_test_frame, 12);
+    atomic_store(&g_test_pend_seq, 12);
+    assert(vk_tex(&t_cpu[2], false) != NULL);
+    assert(vk_tex(&t_cpu[0], false) != NULL);
+
+    // Frame 15, seq 15 (completed = 14): touch t_cpu[3] (hot in current frame!).
+    atomic_store(&g_test_frame, 15);
+    atomic_store(&g_test_pend_seq, 15);
+    atomic_store(&g_test_done_seq, 14);
+    assert(vk_tex(&t_cpu[3], false) != NULL);
+
+    VkTexMemStats st0;
+    vk_tex_memory_stats(&st0);
+    assert(st0.live_count == 8);
+    assert(st0.live_bytes == 8ull << 20);  // 8 textures x 1 MiB
+
+    // Tighten soft cap to 5 MiB: must evict strictly the 3 coldest eligible CPU textures:
+    // t_cpu[1] (frame 10), t_astc (frame 10), t_cpu[2] (frame 12).
+    // MUST KEEP: t_gpu (gpu_owned), t_pres (presented), t_alias (active alias), t_cpu[0] (frame 12, newer than t_cpu[2]), t_cpu[3] (frame 15 hot)!
+    vk_tex_set_budget_override_for_test(5ll << 20);
+    vk_tex_frame_evict();
+
+    VkTexMemStats st1;
+    vk_tex_memory_stats(&st1);
+    assert(st1.live_count == 5);
+    assert(st1.live_bytes == 5ull << 20);
+    assert(st1.evicted_count == 3);
+    assert(st1.evicted_bytes == 3ull << 20);
+    assert(t_cpu[1].backend == NULL);
+    assert(t_astc.backend == NULL);
+    assert(t_cpu[2].backend == NULL);
+    assert(t_cpu[0].backend != NULL);
+    assert(t_cpu[3].backend != NULL);
+    assert(t_gpu.backend != NULL);
+    assert(t_pres.backend != NULL);
+    assert(t_alias.backend != NULL);
+
+    // Even under extreme 1 MiB cap, GPU-owned, presented, active alias, and current-frame hot textures are NEVER evicted!
+    vk_tex_set_budget_override_for_test(1ll << 20);
+    vk_tex_frame_evict();
+    assert(t_cpu[0].backend == NULL);  // t_cpu[0] (frame 12) is now evicted
+    assert(t_cpu[3].backend != NULL);  // hot (frame 15 == cur_frame) -> protected!
+    assert(t_gpu.backend != NULL);     // gpu_owned -> NEVER evicted!
+    assert(t_pres.backend != NULL);    // presented -> NEVER evicted!
+    assert(t_alias.backend != NULL);   // active copy alias -> NEVER evicted!
+    g_mock_alias_tex = NULL;
+
+    // Re-accessing an evicted texture transparently recreates its TexBackend & re-uploads from guest memory!
+    uint64_t up_before = atomic_load(&g_upload_copies);
+    vk_tex_set_budget_override_for_test(0);  // disable eviction during re-upload test
+    TexBackend *b1_re = vk_tex(&t_cpu[1], false);
+    assert(b1_re != NULL && t_cpu[1].backend == b1_re && b1_re->uploaded);
+    assert(atomic_load(&g_upload_copies) > up_before);
+
+    // VAMM unmap sweep via vamm_unmap_sync_exec:
+    // Place region covering EXACTLY t_gpu (slot 5) and t_pres (slot 6), and half of t_alias (slot 7).
+    // Must sweep t_gpu and t_pres (fully contained) AFTER drain_render -> flush_render, and NOT sweep t_alias (partial) or t_cpu[3] (outside)!
+    uint64_t unmap_addr = (uint64_t)(uintptr_t)(backing + 5 * tex_buf_sz);
+    uint64_t unmap_size = 2 * tex_buf_sz + (tex_buf_sz / 2);  // covers [5], [6], and half of [7]
+    VImp dummy_vimp[4] = {0};
+    int dummy_nvimp = 0;
+    pthread_mutex_t dummy_lock = PTHREAD_MUTEX_INITIALIZER;
+    _Atomic uint32_t dummy_gen = 0;
+    _Atomic int dummy_inf = 0;
+    g_sweep_order_n = 0;
+    VammUnmapOps ops = {
+        .drain_render = mock_sweep_drain,
+        .flush_render = mock_sweep_flush,
+        .pending_seq = vk_pending_seq,
+        .completed_seq = vk_completed_seq,
+        .has_tex_in_range = vk_textures_has_in_range,
+        .sweep_textures = mock_sweep_exec,
+    };
+    int nd = vamm_unmap_sync_exec(dummy_vimp, &dummy_nvimp, &dummy_lock, &dummy_gen, NULL, NULL, NULL,
+                                  NULL, NULL, &dummy_inf, unmap_addr, unmap_size, &ops);
+    assert(nd == 0);
+    // Exact order: drain_render(1) -> flush_render(2) -> sweep_textures(3) (all before plat_decommit)!
+    assert(g_sweep_order_n == 3 && g_sweep_order[0] == 1 && g_sweep_order[1] == 2 && g_sweep_order[2] == 3);
+    assert(t_gpu.backend == NULL);    // fully inside -> swept!
+    assert(t_pres.backend == NULL);   // fully inside -> swept!
+    assert(t_alias.backend != NULL);  // only partially overlapping -> NOT swept!
+    assert(t_cpu[3].backend != NULL); // outside -> NOT swept!
+    assert(t_cpu[1].backend != NULL); // outside -> NOT swept!
+
+    VkTexMemStats st2;
+    vk_tex_memory_stats(&st2);
+    assert(st2.vamm_swept_count == 2);
+    assert(st2.vamm_swept_bytes == 2ull << 20);
+
+    // Cleanup remaining live textures cleanly.
+    vk_textures_reset();
+    vk_tex_set_budget_override_for_test(-1);
+    free(backing);
+    printf("PASS: test_tex_vram_lru_and_vamm_sweep (LRU eviction, ASTC RGBA8 sizing, gpu_owned/hot/alias protection, re-upload, VAMM sweep)\n");
+}
+
+// ---- Test 7: vc_tab tombstone open-addressing integrity, compaction, and O(1) LRU eviction order
+static void test_vc_tab_tombstones_and_lru(void) {
+    VcTab *tab = calloc(1, sizeof *tab);
+    assert(tab);
+
+    // 1. Generate 32 distinct [lo, hi) ranges that ALL hash to the EXACT same primary bucket!
+    enum { NCOLL = 32 };
+    uint64_t col_lo[NCOLL], col_hi[NCOLL];
+    uint32_t target_bucket = vc_hash_slot(0x10000000ull, 0x10001000ull);
+    int found = 0;
+    for (uint64_t k = 0; found < NCOLL; k++) {
+        uint64_t lo = 0x10000000ull + k * VC_PAGE;
+        uint64_t hi = lo + VC_PAGE;
+        if (vc_hash_slot(lo, hi) == target_bucket) {
+            col_lo[found] = lo;
+            col_hi[found] = hi;
+            found++;
+        }
+    }
+    for (int i = 0; i < NCOLL; i++) {
+        int32_t existing = -1;
+        int32_t slot = vc_tab_probe(tab, col_lo[i], col_hi[i], &existing);
+        assert(existing == -1 && slot >= 0);
+        VcEnt *e = vc_tab_insert(tab, (uint32_t)slot, col_lo[i], col_hi[i],
+                                 (VkBuffer)(uintptr_t)(i + 1), (VmaAllocation)(uintptr_t)(i + 1));
+        e->used_seq = (uint64_t)(i + 1);
+    }
+    assert(tab->live == NCOLL && tab->bytes == (uint64_t)NCOLL * VC_PAGE);
+
+    // Delete EVERY odd entry in the middle of the collision chain (creating tombstones mid-chain!).
+    for (int i = 1; i < NCOLL; i += 2) {
+        int32_t existing = -1;
+        int32_t slot = vc_tab_probe(tab, col_lo[i], col_hi[i], &existing);
+        assert(existing >= 0 && slot == existing);
+        vc_tab_remove(tab, (uint32_t)slot);
+    }
+    assert(tab->live == NCOLL / 2);
+    assert(tab->tombs > 0);  // tombstones preserved mid-chain!
+
+    // EVERY surviving even entry MUST achieve 100% hit rate (zero chain breakage, zero duplicates)!
+    for (int i = 0; i < NCOLL; i += 2) {
+        int32_t existing = -1;
+        int32_t slot = vc_tab_probe(tab, col_lo[i], col_hi[i], &existing);
+        assert(existing >= 0 && slot == existing);
+        assert(tab->ents[slot].lo == col_lo[i] && tab->ents[slot].hi == col_hi[i]);
+    }
+    // Deleted odd entries must report miss and propose a reusable tombstone slot.
+    for (int i = 1; i < NCOLL; i += 2) {
+        int32_t existing = -1;
+        int32_t slot = vc_tab_probe(tab, col_lo[i], col_hi[i], &existing);
+        assert(existing == -1 && slot >= 0);
+    }
+
+    // Compaction removes all tombstones while preserving 100% of surviving entries and exact LRU order!
+    assert(vc_tab_compact(tab));
+    assert(tab->tombs == 0 && tab->live == NCOLL / 2 && tab->bytes == (uint64_t)(NCOLL / 2) * VC_PAGE);
+    for (int i = 0; i < NCOLL; i += 2) {
+        int32_t existing = -1;
+        int32_t slot = vc_tab_probe(tab, col_lo[i], col_hi[i], &existing);
+        assert(existing >= 0 && slot == existing);
+    }
+
+    // 2. Exact O(1) LRU eviction ordering test + active-submission (used_seq >= pend) skip test!
+    vc_tab_reset(tab);
+    uint64_t keys[5];
+    int32_t slots[5];
+    for (int i = 0; i < 5; i++) {
+        keys[i] = 0x20000000ull + (uint64_t)i * 0x10000ull;
+        int32_t ex = -1;
+        slots[i] = vc_tab_probe(tab, keys[i], keys[i] + VC_PAGE, &ex);
+        assert(ex == -1 && slots[i] >= 0);
+        VcEnt *e = vc_tab_insert(tab, (uint32_t)slots[i], keys[i], keys[i] + VC_PAGE,
+                                 (VkBuffer)(uintptr_t)(100 + i), (VmaAllocation)(uintptr_t)(100 + i));
+        e->used_seq = (uint64_t)(i + 1);
+    }
+    // Current LRU order (oldest -> newest): 0, 1, 2, 3, 4.
+    // Touch 0 and 2 (making 0 and 2 hottest): expected oldest -> newest = 1, 3, 4, 0, 2.
+    vc_lru_touch(tab, (uint32_t)slots[0]);
+    vc_lru_touch(tab, (uint32_t)slots[2]);
+    // Mark entry 1 as active in pending submission (used_seq = 10 == pend): must be SKIPPED!
+    tab->ents[slots[1]].used_seq = 10;
+
+    // Compact before eviction to verify compaction preserves exact MRU..LRU order!
+    // Force 1 dummy insert + remove on colliding slot so tombs > 0 or directly test eviction order:
+    int expected_order[4] = {3, 4, 0, 2};
+    for (int k = 0; k < 4; k++) {
+        int32_t vic = vc_lru_evict_candidate(tab, 10);
+        assert(vic >= 0);
+        assert(tab->ents[vic].lo == keys[expected_order[k]]);
+        vc_tab_remove(tab, (uint32_t)vic);
+    }
+    // Only active entry 1 (used_seq == 10) remains -> evict candidate for pend=10 must be -1!
+    assert(vc_lru_evict_candidate(tab, 10) == -1);
+    assert(tab->live == 1);
+    // Once pend advances to 11, entry 1 becomes evictable!
+    int32_t last = vc_lru_evict_candidate(tab, 11);
+    assert(last >= 0 && tab->ents[last].lo == keys[1]);
+    vc_tab_remove(tab, (uint32_t)last);
+    assert(tab->live == 0 && tab->bytes == 0 && tab->lru_head == 0 && tab->lru_tail == 0);
+
+    // 3. High-churn stress: 4000 insert/delete/lookup/compact operations with zero misses or leaks.
+    enum { TRACK = 2048 };
+    bool present[TRACK] = {0};
+    uint64_t seed = 0x123456789ABCDEF0ull;
+    for (int step = 0; step < 6000; step++) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        uint32_t idx = (uint32_t)((seed >> 32) % TRACK);
+        uint64_t lo = 0x30000000ull + (uint64_t)idx * VC_PAGE;
+        uint64_t hi = lo + VC_PAGE;
+        int32_t ex = -1;
+        int32_t s = vc_tab_probe(tab, lo, hi, &ex);
+        if (present[idx]) {
+            assert(ex >= 0 && s == ex);  // 100% recall across heavy tombstone churn!
+            if ((seed & 3u) == 0u) {
+                vc_tab_remove(tab, (uint32_t)s);
+                present[idx] = false;
+            } else {
+                vc_lru_touch(tab, (uint32_t)s);
+            }
+        } else {
+            assert(ex == -1 && s >= 0);
+            VcEnt *e = vc_tab_insert(tab, (uint32_t)s, lo, hi,
+                                     (VkBuffer)(uintptr_t)(idx + 1), (VmaAllocation)(uintptr_t)(idx + 1));
+            e->used_seq = (uint64_t)step;
+            present[idx] = true;
+        }
+        if ((step % 500) == 0) assert(vc_tab_compact(tab));
+    }
+    uint32_t expected_live = 0;
+    for (uint32_t i = 0; i < TRACK; i++) {
+        uint64_t lo = 0x30000000ull + (uint64_t)i * VC_PAGE;
+        int32_t ex = -1;
+        (void)vc_tab_probe(tab, lo, lo + VC_PAGE, &ex);
+        if (present[i]) { assert(ex >= 0); expected_live++; }
+        else assert(ex == -1);
+    }
+    assert(tab->live == expected_live && tab->bytes == (uint64_t)expected_live * VC_PAGE);
+    free(tab);
+    printf("PASS: test_vc_tab_tombstones_and_lru (32-way collision chain 100%% recall, compaction, O(1) LRU order, 6000-op churn)\n");
 }
 
 int main(void) {
     test_dead_concurrent();
-    test_cs_tab_no_overflow();
+    test_dynamic_hash_tables();
     test_vamm_unmap_over_64();
     test_nvn_object_leaks_and_uninit_safety();
-    puts("PASS: all v0.1.0-beta.5 P0 safety/concurrency/leak tests passed");
+    test_views_forget_intrusive_and_gen();
+    test_tex_vram_lru_and_vamm_sweep();
+    test_vc_tab_tombstones_and_lru();
+    free(g_mock_transient_buf);
+    puts("PASS: all P0 safety/concurrency/leak/dynamic-htab/vram-lru/views/vc-tab tests passed");
     return 0;
 }

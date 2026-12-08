@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../game_addresses.h"
 #include "../hle.h"
 
 uint64_t loader_find_symbol(const char *name);
@@ -59,6 +60,7 @@ RT_ON_RESET(heaps_reset) {
 }
 
 static int unit_scale(void) {
+    if (!game_is_zelda()) return 1;  // 4x host-heap bypass is Zelda bushsanity only; keep non-Zelda buffers inside guest space
     static int s = -1;
     if (s < 0) { const char *e = ENV("LARECOMP_UNIT_HEAP_SCALE"); s = e ? atoi(e) : 4; if (s < 1) s = 1; }
     return s;
@@ -101,6 +103,7 @@ HLE_FUNC("_ZN2nn4lmem14CreateUnitHeapEPvmmiiPNS0_6detail8HeapHeadE", heap_create
 HLE_FUNC("_ZN2nn4lmem15DestroyUnitHeapEPNS0_6detail8HeapHeadE", heap_destroy_unit) {
     uint64_t head = c->x[0];
     CALL("_ZN2nn4lmem15DestroyUnitHeapEPNS0_6detail8HeapHeadE");
+    if (!game_is_zelda()) return;
     pthread_mutex_lock(&g_unit_lock);
     for (int i = 0; i < 256; i++)
         if (g_unit[i].mem && g_unit[i].head == head) {

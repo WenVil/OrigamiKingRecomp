@@ -216,7 +216,284 @@ int plat_cpu_count(void) {
     return GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) ? __builtin_popcountll((unsigned long long)proc) : 0;
 }
 
-void plat_thread_guest(int prio) { (void)prio; }  // (the OS's default scheduling serves the game here)
+// ---- Horizon OS core-mask & priority scheduling
+// Map Horizon virtual cores 0..3 onto allowed host logical processors inside GetProcessAffinityMask:
+// - Prefer highest EfficiencyClass (P-cores on hybrid CPUs) and the largest shared LLC (single CCD).
+// - Place Horizon cores 0, 1, 2 on distinct physical cores (no SMT sibling collisions); when >= 4 physical
+//   cores are available, skip physical core 0 so Windows DPCs and unpinned host render/audio threads stay clear.
+// - Single-bit guest core_mask pins strictly to one host LP (physical Horizon single-core serialization).
+// - Multi-bit guest core_mask binds to the union of mapped slots (falling back to full process affinity if fewer
+//   host LPs are available than requested guest cores).
+typedef struct { uint8_t lp, eff, core, llc; uint32_t id; } HostLp;
+
+static SRWLOCK g_sched_lock = SRWLOCK_INIT;
+static DWORD_PTR g_sched_proc_mask;
+static uint8_t g_horizon_slot_lp[4];
+static DWORD_PTR g_horizon_slot_mask[4];
+static uint8_t g_sched_best_llc;
+static ULONG g_render_cpu_set_ids[64];
+static ULONG g_render_cpu_set_n;
+static uint64_t g_render_cpu_set_mask;
+
+static INIT_ONCE pcore_once = INIT_ONCE_STATIC_INIT;
+static bool pcore_off;
+static BOOL CALLBACK pcore_init(PINIT_ONCE o, PVOID p, PVOID *c);
+
+static bool pcore_disabled(void) {
+    InitOnceExecuteOnce(&pcore_once, pcore_init, NULL, NULL);
+    return pcore_off;
+}
+
+static int cmp_host_lp(const void *pa, const void *pb) {
+    const HostLp *a = pa, *b = pb;
+    if (a->eff != b->eff) return (int)b->eff - (int)a->eff;
+    int a_best = (a->llc == g_sched_best_llc), b_best = (b->llc == g_sched_best_llc);
+    if (a_best != b_best) return b_best - a_best;
+    if (a->llc != b->llc) return (int)a->llc - (int)b->llc;
+    if (a->core != b->core) return (int)a->core - (int)b->core;
+    return (int)a->lp - (int)b->lp;
+}
+
+static void sched_rebuild_locked(DWORD_PTR proc) {
+    HostLp lps[64];
+    int nlps = 0;
+    uint64_t seen_lp = 0;
+
+    ULONG len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
+    uint8_t *buf = len ? malloc(len) : NULL;
+    if (buf && GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, len, &len, GetCurrentProcess(), 0)) {
+        for (ULONG off = 0; off < len;) {
+            SYSTEM_CPU_SET_INFORMATION *i = (SYSTEM_CPU_SET_INFORMATION *)(buf + off);
+            if (!i->Size) break;
+            if (i->Type == CpuSetInformation && i->CpuSet.Group == 0 && i->CpuSet.LogicalProcessorIndex < 64) {
+                uint8_t lp = i->CpuSet.LogicalProcessorIndex;
+                if (((proc >> lp) & 1) && !(seen_lp & (1ull << lp)) && nlps < 64) {
+                    seen_lp |= (1ull << lp);
+                    lps[nlps++] = (HostLp){lp, i->CpuSet.EfficiencyClass, i->CpuSet.CoreIndex,
+                                           i->CpuSet.LastLevelCacheIndex, i->CpuSet.Id};
+                }
+            }
+            off += i->Size;
+        }
+    }
+    free(buf);
+
+    if (nlps == 0) {
+        for (int bit = 0; bit < 64 && nlps < 64; bit++) {
+            if ((proc >> bit) & 1) lps[nlps++] = (HostLp){(uint8_t)bit, 0, (uint8_t)bit, 0, 0};
+        }
+    }
+    if (nlps == 0) {
+        lps[nlps++] = (HostLp){0, 0, 0, 0, 0};
+        proc = 1;
+    }
+
+    // Choose the LLC (CCD/L3 domain) that holds the most distinct physical cores in the highest efficiency class.
+    uint8_t min_eff = lps[0].eff, max_eff = lps[0].eff;
+    for (int i = 1; i < nlps; i++) {
+        if (lps[i].eff < min_eff) min_eff = lps[i].eff;
+        if (lps[i].eff > max_eff) max_eff = lps[i].eff;
+    }
+    uint8_t best_llc = lps[0].llc;
+    int best_llc_cores = -1;
+    for (int i = 0; i < nlps; i++) {
+        if (lps[i].eff != max_eff) continue;
+        uint8_t cand = lps[i].llc;
+        int cnt = 0;
+        for (int j = 0; j < nlps; j++) {
+            if (lps[j].eff != max_eff || lps[j].llc != cand) continue;
+            bool dup = false;
+            for (int k = 0; k < j; k++)
+                if (lps[k].eff == max_eff && lps[k].llc == cand && lps[k].core == lps[j].core) { dup = true; break; }
+            if (!dup) cnt++;
+        }
+        if (cnt > best_llc_cores || (cnt == best_llc_cores && cand < best_llc)) {
+            best_llc_cores = cnt;
+            best_llc = cand;
+        }
+    }
+    g_sched_best_llc = best_llc;
+    qsort(lps, (size_t)nlps, sizeof lps[0], cmp_host_lp);
+
+    // Separate distinct physical cores (1 LP per physical core) from SMT siblings.
+    uint8_t phys[64], smt[64];
+    int n_phys = 0, n_smt = 0;
+    for (int i = 0; i < nlps; i++) {
+        bool dup = false;
+        for (int j = 0; j < i; j++) {
+            if (lps[j].eff == lps[i].eff && lps[j].llc == lps[i].llc && lps[j].core == lps[i].core) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) phys[n_phys++] = lps[i].lp;
+        else smt[n_smt++] = lps[i].lp;
+    }
+
+    if (n_phys >= 4) {
+        // Leave physical core 0 (typically LP 0 / OS DPCs / first host render target) clear of Horizon cores 0..2.
+        g_horizon_slot_lp[0] = phys[1];
+        g_horizon_slot_lp[1] = phys[2];
+        g_horizon_slot_lp[2] = phys[3];
+        g_horizon_slot_lp[3] = phys[0];
+    } else if (n_phys == 3) {
+        g_horizon_slot_lp[0] = phys[0];
+        g_horizon_slot_lp[1] = phys[1];
+        g_horizon_slot_lp[2] = phys[2];
+        g_horizon_slot_lp[3] = n_smt > 0 ? smt[0] : phys[0];
+    } else {
+        uint8_t pool[64];
+        int n_pool = 0;
+        for (int i = 0; i < n_phys; i++) pool[n_pool++] = phys[i];
+        for (int i = 0; i < n_smt; i++) pool[n_pool++] = smt[i];
+        for (int c = 0; c < 4; c++) g_horizon_slot_lp[c] = pool[c % n_pool];
+    }
+    for (int c = 0; c < 4; c++) g_horizon_slot_mask[c] = (DWORD_PTR)1ull << g_horizon_slot_lp[c];
+
+    // Build PLAT_PERF_RENDER CPU sets when >= 4 physical cores are available: exclude Horizon Core 0's physical core
+    // (and LP) so host render/audio work does not contend with the guest main thread pinned to Core 0.
+    g_render_cpu_set_n = 0;
+    g_render_cpu_set_mask = 0;
+    if (n_phys >= 4) {
+        uint8_t c0_lp = g_horizon_slot_lp[0], c0_eff = 0, c0_llc = 0, c0_core = 0;
+        bool have_c0 = false;
+        for (int i = 0; i < nlps; i++) {
+            if (lps[i].lp == c0_lp) {
+                c0_eff = lps[i].eff;
+                c0_llc = lps[i].llc;
+                c0_core = lps[i].core;
+                have_c0 = true;
+                break;
+            }
+        }
+        bool hybrid_in_proc = (max_eff > min_eff);
+        for (int i = 0; i < nlps; i++) {
+            if (!lps[i].id) continue;
+            if (hybrid_in_proc && lps[i].eff <= min_eff) continue;
+            if (have_c0 && lps[i].eff == c0_eff && lps[i].llc == c0_llc && lps[i].core == c0_core) continue;
+            if (lps[i].lp == c0_lp) continue;
+            g_render_cpu_set_ids[g_render_cpu_set_n++] = lps[i].id;
+            g_render_cpu_set_mask |= (1ull << lps[i].lp);
+        }
+        if (g_render_cpu_set_n == 0) {
+            for (int i = 0; i < nlps; i++) {
+                if (!lps[i].id || lps[i].lp == c0_lp) continue;
+                g_render_cpu_set_ids[g_render_cpu_set_n++] = lps[i].id;
+                g_render_cpu_set_mask |= (1ull << lps[i].lp);
+            }
+        }
+    }
+
+    bool first_or_changed = (g_sched_proc_mask != proc);
+    g_sched_proc_mask = proc;
+    if (first_or_changed) {
+        fprintf(stderr, "[sched] horizon cores 0..2 -> host LPs {%u, %u, %u} (core3=%u; %d phys / %d logical in proc mask 0x%llx; render_set=0x%llx)\n",
+                (unsigned)g_horizon_slot_lp[0], (unsigned)g_horizon_slot_lp[1], (unsigned)g_horizon_slot_lp[2],
+                (unsigned)g_horizon_slot_lp[3], n_phys, nlps, (unsigned long long)proc,
+                (unsigned long long)g_render_cpu_set_mask);
+    }
+}
+
+static DWORD_PTR sched_ensure_locked_or_valid(DWORD_PTR slots_out[4], ULONG render_ids_out[64], ULONG *render_n_out,
+                                              uint64_t *render_mask_out) {
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) proc = 1;
+
+    AcquireSRWLockShared(&g_sched_lock);
+    bool valid = (g_sched_proc_mask == proc);
+    if (valid) {
+        if (slots_out) memcpy(slots_out, g_horizon_slot_mask, sizeof g_horizon_slot_mask);
+        if (render_ids_out && render_n_out) {
+            *render_n_out = g_render_cpu_set_n;
+            if (g_render_cpu_set_n) memcpy(render_ids_out, g_render_cpu_set_ids, g_render_cpu_set_n * sizeof(ULONG));
+        }
+        if (render_mask_out) *render_mask_out = g_render_cpu_set_mask;
+    }
+    ReleaseSRWLockShared(&g_sched_lock);
+
+    if (!valid) {
+        AcquireSRWLockExclusive(&g_sched_lock);
+        if (g_sched_proc_mask != proc) sched_rebuild_locked(proc);
+        if (slots_out) memcpy(slots_out, g_horizon_slot_mask, sizeof g_horizon_slot_mask);
+        if (render_ids_out && render_n_out) {
+            *render_n_out = g_render_cpu_set_n;
+            if (g_render_cpu_set_n) memcpy(render_ids_out, g_render_cpu_set_ids, g_render_cpu_set_n * sizeof(ULONG));
+        }
+        if (render_mask_out) *render_mask_out = g_render_cpu_set_mask;
+        ReleaseSRWLockExclusive(&g_sched_lock);
+    }
+    return proc;
+}
+
+static DWORD_PTR sched_query_host_mask(uint64_t guest_core_mask) {
+    DWORD_PTR slots[4];
+    DWORD_PTR proc = sched_ensure_locked_or_valid(slots, NULL, NULL, NULL);
+
+    uint64_t m = guest_core_mask & 0xFull;
+    if (!m) return proc;
+    int bits = __builtin_popcountll(m);
+    DWORD_PTR host = 0;
+    for (int c = 0; c < 4; c++)
+        if (m & (1ull << c)) host |= slots[c];
+    if (bits == 1) return host ? host : proc;
+    if (__builtin_popcountll((unsigned long long)host) < bits) host = proc;
+    return host ? host : proc;
+}
+
+static int sched_proc_lp_count(void) {
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) return 1;
+    return __builtin_popcountll((unsigned long long)proc);
+}
+
+static int horizon_prio_to_win(int prio, int host_lps) {
+    // Horizon kernel priority: 0..63 (app range 28..59, main/default = 44; lower = more urgent).
+    // When process affinity exposes <= 2 logical processors, Horizon Core 0 and Core 2 collapse onto the same
+    // host LP (or all cores onto 1 LP). Compress guest thread priorities to NORMAL so cross-core spin/handshakes
+    // share Windows round-robin timeslices instead of triggering multi-second priority starvation.
+    if (host_lps <= 2) return THREAD_PRIORITY_NORMAL;
+    // Reserve TIME_CRITICAL for vsync/OS and avoid IDLE to prevent permanent starvation.
+    if (prio <= 31) return THREAD_PRIORITY_HIGHEST;
+    if (prio < 44) return THREAD_PRIORITY_ABOVE_NORMAL;
+    if (prio <= 44) return THREAD_PRIORITY_NORMAL;
+    if (prio <= 51) return THREAD_PRIORITY_BELOW_NORMAL;
+    return THREAD_PRIORITY_LOWEST;
+}
+
+uint64_t plat_horizon_host_mask(uint64_t guest_core_mask) {
+    return (uint64_t)sched_query_host_mask(guest_core_mask);
+}
+
+uint64_t plat_horizon_render_cpu_set_mask(void) {
+    if (pcore_disabled()) return 0;
+    uint64_t rmask = 0;
+    sched_ensure_locked_or_valid(NULL, NULL, NULL, &rmask);
+    return rmask;
+}
+
+void plat_thread_set_priority(uintptr_t handle, int prio) {
+    HANDLE h = handle ? (HANDLE)handle : GetCurrentThread();
+    SetThreadPriority(h, horizon_prio_to_win(prio, sched_proc_lp_count()));
+    if (!pcore_disabled() && prio <= 44) {
+        THREAD_POWER_THROTTLING_STATE tp = {
+            .Version = THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            .ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            .StateMask = 0,
+        };
+        SetThreadInformation(h, ThreadPowerThrottling, &tp, sizeof tp);
+    }
+}
+
+void plat_thread_set_core_mask(uintptr_t handle, uint64_t guest_core_mask) {
+    HANDLE h = handle ? (HANDLE)handle : GetCurrentThread();
+    DWORD_PTR mask = sched_query_host_mask(guest_core_mask);
+    if (mask) SetThreadAffinityMask(h, mask);
+}
+
+void plat_thread_guest(int prio) {
+    plat_thread_set_priority(0, prio);
+}
 
 // ---- performance cores (hybrid CPUs: P-cores + E-cores)
 // Windows may run the game, render and vsync threads on efficiency cores, where they run far slower (another Switch
@@ -225,8 +502,6 @@ void plat_thread_guest(int prio) { (void)prio; }  // (the OS's default schedulin
 // hard pin, and they are only the cores the process affinity allows: when the affinity already excludes the E-cores
 // (or the P-cores), nothing is selected, so an affinity-limited run (e.g. 0xF) schedules exactly as before.
 // Not hybrid: no CPU sets. LARECOMP_PCORE=0: none of this (the process-wide opt-out in plat_init stays).
-static INIT_ONCE pcore_once = INIT_ONCE_STATIC_INIT;
-static bool pcore_off;
 static ULONG *pcore_ids;  // the selected CPU set ids (NULL: no selection)
 static ULONG pcore_n;
 static const char *pcore_how = "";
@@ -306,12 +581,29 @@ void plat_thread_perf_core(int role) {
         .StateMask = 0,  // (controlled, and off: never EcoQoS)
     };
     bool thr = SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &tp, sizeof tp) != 0;
-    bool sets = !pcore_ids || SetThreadSelectedCpuSets(GetCurrentThread(), pcore_ids, pcore_n) != 0;
+    // The main guest thread is pinned to a dedicated P-core via Horizon core affinity (SetThreadAffinityMask),
+    // which supersedes SetThreadSelectedCpuSets. On >= 4 physical cores, PLAT_PERF_RENDER uses CPU sets excluding
+    // Horizon Core 0 so host rendering does not contend with the guest main thread; vsync keeps P-core CPU sets.
+    bool sets = true;
+    const char *how = pcore_how;
+    if (role == PLAT_PERF_RENDER) {
+        ULONG rids[64];
+        ULONG rn = 0;
+        sched_ensure_locked_or_valid(NULL, rids, &rn, NULL);
+        if (rn > 0) {
+            sets = SetThreadSelectedCpuSets(GetCurrentThread(), rids, rn) != 0;
+            how = " (CPU sets excluding Horizon Core 0)";
+        } else if (pcore_ids) {
+            sets = SetThreadSelectedCpuSets(GetCurrentThread(), pcore_ids, pcore_n) != 0;
+        }
+    } else if (role != PLAT_PERF_GAME && pcore_ids) {
+        sets = SetThreadSelectedCpuSets(GetCurrentThread(), pcore_ids, pcore_n) != 0;
+    }
     static volatile LONG logged;  // (once per role: a reboot's new game thread applies the same, quietly)
     static const char *const names[] = {"game", "render", "vsync"};
     if (role < 0 || role > 2 || (InterlockedOr(&logged, 1 << role) & (1 << role))) return;
     fprintf(stderr, "[pcore] %s thread: power throttling %s%s%s\n", names[role], thr ? "off" : "unchanged (refused)",
-            pcore_how, sets ? "" : " (CPU sets refused)");
+            how, sets ? "" : " (CPU sets refused)");
 }
 
 void plat_thread_realtime(uint64_t period_ns) {

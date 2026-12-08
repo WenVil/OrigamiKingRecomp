@@ -521,6 +521,8 @@ void vk_gpuprof_report(void) {
 }
 
 static void vamm_sync_copies(void);
+static void vc_free_dead(bool all);
+static void vc_tab_maybe_compact(void);
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
@@ -566,7 +568,12 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     cum_submits++;
     ring_retire();
     vk_collect_dead();
-    if (signal) gc_frame();  // (a present: once a frame)
+    vc_free_dead(false);
+    vc_tab_maybe_compact();
+    if (signal) {
+        gc_frame();  // (a present: once a frame)
+        vk_tex_frame_evict();
+    }
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
@@ -2091,8 +2098,7 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     return h;
 }
 
-#define PROG_TAB 4096
-static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
+static PtrHashTab prog_tab = {.init_cap = PROG_TAB_INIT};
 
 static void prog_fp_check(Prog *p, NvnProgram *np) {  // (the lookups below are by code address: shader_prep.h)
     shader_fp_check(&p->fp[0], &np->stages[0], "vs");
@@ -2137,19 +2143,17 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     for (size_t i = 0; i < sizeof *vkey; i++) { h ^= vb[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
     if (!h) h = 1;
-    uint32_t slot = (uint32_t)(h ^ (h >> 31)) & (PROG_TAB - 1);
-    while (prog_tab[slot].key && prog_tab[slot].key != h) slot = (slot + 1) & (PROG_TAB - 1);
-    if (prog_tab[slot].key) {
-        prog_fp_check(prog_tab[slot].prog, np);
-        return prog_tab[slot].prog;
+    Prog *hit = ptr_htab_find(&prog_tab, h);
+    if (hit) {
+        prog_fp_check(hit, np);
+        return hit;
     }
     {   // prepared before the game (the same code and keys)
         uint64_t vh = shader_stage_hash(&np->stages[0]), fh = shader_stage_hash(&np->stages[1]);
         uint64_t ck = prog_content_key(vh, fh, vkey, fkey);
         Prog *pp = vh && fh && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
         if (pp) {
-            prog_tab[slot].key = h;
-            prog_tab[slot].prog = pp;
+            ptr_htab_put(&prog_tab, h, pp);
             prog_fp_check(pp, np);
             return pp;
         }
@@ -2157,8 +2161,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     }
     Prog *p = calloc(1, sizeof *p);
     prog_fp_check(p, np);  // (takes the fingerprint)
-    prog_tab[slot].key = h;
-    prog_tab[slot].prog = p;
+    ptr_htab_put(&prog_tab, h, p);
     for (int i = 0; i < 2; i++) {
         p->code[i] = np->stages[i].code_addr;
         p->cmax[i] = np->stages[i].const_offset ? np->stages[i].const_offset : 0x10000;
@@ -2377,8 +2380,7 @@ struct PipeMemo {
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
-#define PIPE_TAB 8192
-static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
+static PtrHashTab pipe_tab = {.init_cap = PIPE_TAB_INIT};
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
@@ -2793,6 +2795,7 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         st.rt_dirty = true;
         VkImage im = s->image; s->image = d->image; d->image = im;
         VmaAllocation m = s->mem; s->mem = d->mem; d->mem = m;
+        uint64_t vb = s->vram_bytes; s->vram_bytes = d->vram_bytes; d->vram_bytes = vb;
         vk_views_forget(s);
         vk_views_forget(d);
         stat_alias_renamed++;
@@ -2836,6 +2839,11 @@ static bool alias_make(NvnTexture *src, NvnTexture *dst, TexBackend *s, TexBacke
 // textures.c: t is being freed - an alias source hands its contents over first
 void vk_alias_texture_destroyed(NvnTexture *t) {
     if (naliases) alias_before_write(t, 0, "freed");
+}
+bool vk_alias_involves(const NvnTexture *t) {
+    for (int i = 0; i < naliases; i++)
+        if (aliases[i].src == t || aliases[i].dst == t) return true;
+    return false;
 }
 void vk_alias_reset(void) { naliases = 0; }  // (reboot: every texture goes)
 
@@ -4591,6 +4599,13 @@ static void vamm_unmap_destroy_buf(VkBuffer buf, VkDeviceMemory mem) {
 static void vamm_unmap_note(uint64_t addr, uint64_t size, int ndead, uint64_t wait_s, bool flushed) {
     dl_op_push(DL_OP_UNMAP, flushed ? 1 : 0, (uint16_t)ndead, 0, (uint32_t)(size >> 12), 0, wait_s, addr, size);
 }
+static void vamm_unmap_sweep_textures_rt(uint64_t addr, uint64_t size) {
+    (void)vk_textures_unmap_sweep(addr, size);
+}
+static void vamm_unmap_sweep_textures(uint64_t addr, uint64_t size) {
+    if (rq_on() && !rq_current_item()) rq_run_sync(vamm_unmap_sweep_textures_rt, addr, size);
+    else vamm_unmap_sweep_textures_rt(addr, size);
+}
 
 static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
     if (!vamm_mode || !size) return;
@@ -4616,6 +4631,8 @@ static void vamm_unmap_sync(uint64_t addr, uint64_t size) {
         .destroy_buf = vamm_unmap_destroy_buf,
         .is_stopping = rq_stopping,
         .note_unmap = vamm_unmap_note,
+        .has_tex_in_range = vk_textures_has_in_range,
+        .sweep_textures = vamm_unmap_sweep_textures,
     };
     int nd = vamm_unmap_sync_exec(vimp, &nvimp, &vimp_lock, &gc_gen, &vamm_copy_count, &gc_imported, &gc_imported_bytes,
                                   vimp_unmap_hist, &vimp_unmap_hist_n, &vamm_touch_inflight, addr, size, &ops);
@@ -5257,18 +5274,12 @@ static void gfast_finish(VkCommandBuffer cb) {
 // of fetches across the bus. Overlapping ranges are separate entries; the per-page generation keeps them all current.
 // Pages the GPU writes itself (a compute dispatch's copy-back, gfast_finish) are never cached: draws over them read the
 // heap in place as before, and so does everything when the OS gives no write tracking. LARECOMP_VK_VCACHE=0: off.
-#define VC_PAGE 4096ull
-#define VC_TAB 8192                   // entries (open addressing)
-#define VC_MAX_RANGE (64ull << 20)    // larger bound ranges: read in place
-#define VC_BUDGET (768ull << 20)      // device-local bytes kept; the least recently used go first
-typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
-static VcEnt vc_tab[VC_TAB];
+static VcTab vc_tab;
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
 static int vc_npend;
 static uint32_t *vc_page_gen;  // per heap page: the generation of its last CPU write seen (vc_gen when observed)
 static uint8_t *vc_page_gpu;   // per heap page: written by the GPU
 static uint32_t vc_gen = 1, vc_epoch = 1;  // (epoch: bumped when pages turn GPU-written: entries check again)
-static uint64_t vc_bytes;
 #define VC_DEAD 1024
 static struct { VkBuffer b; VmaAllocation m; uint64_t seq; } vc_dead[VC_DEAD];
 static int vc_ndead;
@@ -5277,6 +5288,7 @@ static int vc_on = -1;
 uint64_t prof_vc_hits, prof_vc_bypass, prof_vc_copied, prof_vc_queries, prof_vc_scan_pages, prof_vc_scan_ns;
 
 static void vc_free_dead(bool all) {
+    if (!vc_ndead) return;
     uint64_t done = vk_completed_seq();
     int k = 0;
     for (int i = 0; i < vc_ndead; i++) {
@@ -5286,13 +5298,21 @@ static void vc_free_dead(bool all) {
     vc_ndead = k;
 }
 
-static bool vc_drop(VcEnt *e) {  // (freed once the submissions that may read it are done)
+static bool vc_drop_slot(uint32_t slot) {  // (freed once the submissions that may read it are done)
+    VcEnt *e = &vc_tab.ents[slot];
+    if (e->state != VC_SLOT_LIVE) return true;
     if (vc_ndead == VC_DEAD) { vk_wait_seq(vk_pending_seq() - 1); vc_free_dead(false); }
     if (vc_ndead == VC_DEAD) return false;  // (all read by the pending submission: keep it)
     vc_dead[vc_ndead].b = e->buf; vc_dead[vc_ndead].m = e->mem; vc_dead[vc_ndead++].seq = e->used_seq;
-    vc_bytes -= e->hi - e->lo;
-    memset(e, 0, sizeof *e);
+    vc_tab_remove(&vc_tab, slot);
     return true;
+}
+
+// Rehash tombstones out of vc_tab at submit boundary when vc_npend == 0 (never invalidating vc_pend indices).
+static void vc_tab_maybe_compact(void) {
+    if (vc_npend != 0) return;
+    if (vc_tab.tombs > VC_TAB / 4u || (vc_tab.tombs > 0 && (vc_tab.live + vc_tab.tombs) * 10u >= VC_TAB * 7u))
+        vc_tab_compact(&vc_tab);
 }
 
 // The page tables (vc_page_gen / vc_page_gpu and sparse 2 MiB VAMM leaves) exist whenever the OS gives write tracking:
@@ -5409,8 +5429,9 @@ static void vc_sync_unmaps(bool drop_vcache) {
     for (int i = 0; i < n; i++) {
         uint64_t lo = q[i].lo & ~(VC_PAGE - 1), hi = (q[i].hi + VC_PAGE - 1) & ~(VC_PAGE - 1);
         if (drop_vcache) {
-            for (int s = 0; s < VC_TAB; s++) {
-                if (vc_tab[s].buf && vc_tab[s].lo < hi && vc_tab[s].hi > lo) vc_drop(&vc_tab[s]);
+            for (uint32_t s = 0; s < VC_TAB; s++) {
+                if (vc_tab.ents[s].state == VC_SLOT_LIVE && vc_tab.ents[s].lo < hi && vc_tab.ents[s].hi > lo)
+                    vc_drop_slot(s);
             }
         }
         if (lo == ALIAS_BASE && hi == ALIAS_BASE + ALIAS_SIZE && vamm_pt) {
@@ -5605,37 +5626,36 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
     vc_sync_unmaps(true);
     uint64_t lo = addr & ~(VC_PAGE - 1), hi = (addr + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     uint64_t pend = vk_pending_seq();
-    uint64_t h = (lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VC_TAB - 1), free_slot = ~0u, old_slot = ~0u;
-    VcEnt *e = NULL;
-    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VC_TAB - 1)) {
-        VcEnt *c = &vc_tab[slot];
-        if (c->buf && c->lo == lo && c->hi == hi) { e = c; break; }
-        if (!c->buf && free_slot == ~0u) free_slot = slot;
-        if (c->buf && c->used_seq < pend && (old_slot == ~0u || c->used_seq < vc_tab[old_slot].used_seq)) old_slot = slot;
-    }
+    int32_t existing = -1;
+    int32_t slot = vc_tab_probe(&vc_tab, lo, hi, &existing);
+    VcEnt *e = existing >= 0 ? &vc_tab.ents[existing] : NULL;
     if (!e) {  // a new range: check coverage only on miss, then give it a device-local buffer (gen 0: copied whole at submission)
         bool covered = vamm_mode ? vamm_covers(lo, hi - lo) : gmem_covers(lo - HEAP_BASE, hi - lo);
         if (!covered) return false;
-        if (vc_npend == VC_TAB) return false;
+        if (vc_npend == (int)VC_TAB) return false;
         if (vc_ndead) vc_free_dead(false);
-        if (free_slot == ~0u) {
-            if (old_slot == ~0u || !vc_drop(&vc_tab[old_slot])) return false;
-            free_slot = old_slot;
+        while (vc_tab.bytes + (hi - lo) > VC_BUDGET || vc_tab.live >= (VC_TAB * 3u) / 4u) {  // O(1) LRU tail eviction
+            int32_t lru = vc_lru_evict_candidate(&vc_tab, pend);
+            if (lru < 0 || !vc_drop_slot((uint32_t)lru)) return false;
         }
-        while (vc_bytes + (hi - lo) > VC_BUDGET) {  // over budget: the least recently used entry goes
-            int lru = -1;
-            for (int i = 0; i < VC_TAB; i++)
-                if (vc_tab[i].buf && vc_tab[i].used_seq < pend && (lru < 0 || vc_tab[i].used_seq < vc_tab[lru].used_seq)) lru = i;
-            if (lru < 0 || !vc_drop(&vc_tab[lru])) return false;
+        slot = vc_tab_probe(&vc_tab, lo, hi, &existing);
+        if (existing >= 0) {
+            e = &vc_tab.ents[existing];
+        } else {
+            if (slot < 0) {
+                int32_t lru = vc_lru_evict_candidate(&vc_tab, pend);
+                if (lru < 0 || !vc_drop_slot((uint32_t)lru)) return false;
+                slot = vc_tab_probe(&vc_tab, lo, hi, &existing);
+                if (slot < 0) return false;
+            }
+            VkBuffer vbuf = VK_NULL_HANDLE;
+            VmaAllocation vmem = VK_NULL_HANDLE;
+            VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = hi - lo,
+                                     .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &vbuf, &vmem, NULL) != VK_SUCCESS) return false;
+            e = vc_tab_insert(&vc_tab, (uint32_t)slot, lo, hi, vbuf, vmem);
         }
-        e = &vc_tab[free_slot];
-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = hi - lo,
-                                 .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->buf, &e->mem, NULL) != VK_SUCCESS) { memset(e, 0, sizeof *e); return false; }
-        e->lo = lo; e->hi = hi;
-        vc_bytes += hi - lo;
     }
     if (e->epoch != vc_epoch) {  // (pages turned GPU-written since: is this range one of them?)
         e->gpu = false;
@@ -5648,9 +5668,10 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
         e->epoch = vc_epoch;
     }
     if (e->gpu) { prof_vc_bypass++; return false; }
+    vc_lru_touch(&vc_tab, (uint32_t)slot);
     if (e->used_seq != pend) {  // first use in this submission: brought up to date by vc_flush before it runs
         e->used_seq = pend;
-        vc_pend[vc_npend++] = (uint32_t)(e - vc_tab);
+        vc_pend[vc_npend++] = (uint32_t)slot;
     }
     prof_vc_hits++;
     *buf = e->buf;
@@ -5659,7 +5680,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
 }
 
 static int vc_pend_cmp(const void *a, const void *b) {
-    uint64_t x = vc_tab[*(const uint32_t *)a].lo, y = vc_tab[*(const uint32_t *)b].lo;
+    uint64_t x = vc_tab.ents[*(const uint32_t *)a].lo, y = vc_tab.ents[*(const uint32_t *)b].lo;
     return x < y ? -1 : x > y;
 }
 
@@ -5674,13 +5695,14 @@ void vc_flush(void) {
     static uint64_t pages[4096];
     uint64_t t0 = SDL_GetTicksNS();
     for (int i = 0; i < vc_npend;) {
-        if (!vc_tab[vc_pend[i]].buf) { i++; continue; }
-        uint64_t lo = vc_tab[vc_pend[i]].lo, hi = vc_tab[vc_pend[i]].hi;
+        VcEnt *ei = &vc_tab.ents[vc_pend[i]];
+        if (ei->state != VC_SLOT_LIVE || !ei->buf) { i++; continue; }
+        uint64_t lo = ei->lo, hi = ei->hi;
         bool in_heap = lo >= HEAP_BASE;
         int j = i + 1;
         for (; j < vc_npend; j++) {
-            VcEnt *ej = &vc_tab[vc_pend[j]];
-            if (!ej->buf) continue;
+            VcEnt *ej = &vc_tab.ents[vc_pend[j]];
+            if (ej->state != VC_SLOT_LIVE || !ej->buf) continue;
             if ((ej->lo >= HEAP_BASE) != in_heap || ej->lo > hi + 64 * VC_PAGE) break;
             if (ej->hi > hi) hi = ej->hi;
         }
@@ -5706,8 +5728,8 @@ void vc_flush(void) {
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
     VkCommandBuffer cb = vk_upload_cmd();
     for (int i = 0; i < vc_npend; i++) {
-        VcEnt *e = &vc_tab[vc_pend[i]];
-        if (!e->buf) continue;
+        VcEnt *e = &vc_tab.ents[vc_pend[i]];
+        if (e->state != VC_SLOT_LIVE || !e->buf) continue;
         uint64_t gbase = e->lo >= HEAP_BASE ? HEAP_BASE : ALIAS_BASE;
         VkBufferCopy cp[64];
         int nc = 0;
@@ -5780,19 +5802,24 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
     return true;
 }
 
-static CsEnt g_cs_tab[CS_TAB];  // compute programs by code address (open-addressing hash table)
-static int g_cs_n;
+static PtrHashTab g_cs_tab = {.init_cap = CS_TAB_INIT};  // compute programs by code address (dynamic hash table)
+
+// Process shutdown cleanup (device.c backend_quit; render thread stopped & GPU idle): free dynamic hash tables.
+void vk_exec_quit(void) {
+    ptr_htab_free(&prog_tab);
+    ptr_htab_free(&pipe_tab);
+    ptr_htab_free(&g_cs_tab);
+}
 
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
-    memset(prog_tab, 0, sizeof prog_tab);
-    memset(pipe_tab, 0, sizeof pipe_tab);
-    memset(g_cs_tab, 0, sizeof g_cs_tab);
+    ptr_htab_free(&prog_tab);
+    ptr_htab_free(&pipe_tab);
+    ptr_htab_free(&g_cs_tab);
     key_gen++;  // (the key memo: the tables' answers are gone)
     ds_gen++;   // (set reuse: the heap import below is destroyed at once)
-    g_cs_n = 0;
     gcopy_gen++;
     if (gmem_buf) {
 #ifdef __linux__
@@ -5830,12 +5857,12 @@ void vk_exec_reset(void) {
         uint32_t miss_n = (uint32_t)(vamm_mode ? GMEM_VAMM_BUCKETS : GC_MAX);
         if (gc_miss) { memset(gc_miss, 0, sizeof(uint32_t) * miss_n); memset(gc_miss + miss_n, 0xFF, sizeof(uint32_t) * miss_n); }
     }
-    for (int i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
-        if (vc_tab[i].buf) vmaDestroyBuffer(g_vk.vma, vc_tab[i].buf, vc_tab[i].mem);
-    memset(vc_tab, 0, sizeof vc_tab);
+    for (uint32_t i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
+        if (vc_tab.ents[i].state == VC_SLOT_LIVE && vc_tab.ents[i].buf)
+            vmaDestroyBuffer(g_vk.vma, vc_tab.ents[i].buf, vc_tab.ents[i].mem);
+    vc_tab_reset(&vc_tab);
     vc_npend = 0;
     vc_free_dead(true);
-    vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, HEAP_MAX / VC_PAGE);
     if (vamm_pt) {
         for (size_t i = 0; i < (ALIAS_SIZE >> VAMM_PT_SHIFT); i++) { free(vamm_pt[i]); vamm_pt[i] = NULL; }
@@ -6058,6 +6085,8 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
+                NvnTexture *at = naliases ? alias_read(e->tex) : e->tex;
+                if (at && at->backend) ((TexBackend *)at->backend)->last_used_seq = vk_pending_seq();
             } else {
                 view = vk_view(naliases ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
@@ -6317,9 +6346,7 @@ static bool translate_compute(CsProg *cp, const uint8_t *code, size_t max, uint6
 static CsProg *compute_program(NvnProgram *np) {
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
-    uint32_t insert_slot = 0;
-    bool has_slot = false;
-    CsProg *hit = (CsProg *)cs_tab_lookup(g_cs_tab, CS_TAB, ss->code_addr, &insert_slot, &has_slot);
+    CsProg *hit = ptr_htab_find(&g_cs_tab, ss->code_addr);
     if (hit) {
         shader_fp_check(&hit->p.fp[0], ss, "cs");  // (keyed by code address: shader_prep.h)
         return hit;
@@ -6336,7 +6363,7 @@ static CsProg *compute_program(NvnProgram *np) {
     uint64_t ch = shader_stage_hash(ss);
     CsProg *cp = ch && prep_cs_n ? PREP_GET(prep_cs, cs_content_key(ch, local)) : NULL;  // prepared before the game
     if (cp) {
-        cs_tab_insert(g_cs_tab, CS_TAB, &g_cs_n, ss->code_addr, cp, insert_slot, has_slot);
+        ptr_htab_put(&g_cs_tab, ss->code_addr, cp);
         shader_fp_check(&cp->p.fp[0], ss, "cs");
         return cp;
     }
@@ -6344,7 +6371,7 @@ static CsProg *compute_program(NvnProgram *np) {
     cp = calloc(1, sizeof *cp);
     shader_fp_check(&cp->p.fp[0], ss, "cs");  // (takes the fingerprint)
     cp->code = ss->code_addr;  // (for the build logs)
-    cs_tab_insert(g_cs_tab, CS_TAB, &g_cs_n, ss->code_addr, cp, insert_slot, has_slot);
+    ptr_htab_put(&g_cs_tab, ss->code_addr, cp);
     memcpy(cp->local, local, sizeof local);
     if (!translate_compute(cp, (const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, ss->code_addr))
         return cp;
@@ -6932,9 +6959,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
-        uint32_t pslot = (uint32_t)(ph ^ (ph >> 29)) & (PIPE_TAB - 1);
-        while (pipe_tab[pslot].key && pipe_tab[pslot].key != ph) pslot = (pslot + 1) & (PIPE_TAB - 1);
-        pp = pipe_tab[pslot].pipe;
+        pp = ptr_htab_find(&pipe_tab, ph);
         if (!pp) {
             if (shader_rec_recording()) {
                 ShaderRec rec;
@@ -6955,8 +6980,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 pp->k = k;
                 run_job(build_pipeline, pp);
             }
-            pipe_tab[pslot].key = ph;
-            pipe_tab[pslot].pipe = pp;
+            ptr_htab_put(&pipe_tab, ph, pp);
         }
         if (pm) {
             pm->gen = key_gen; pm->ncolor = pass_ncolor; pm->samples = pass_samples; pm->depth = pass_depth; pm->stencil = pass_stencil;

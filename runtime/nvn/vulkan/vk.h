@@ -121,7 +121,25 @@ typedef struct TexBackend {
     // (g_vk.lean_usage) the only formats views of this image may have: nview_fmt 0 = any compatible one
     VkFormat view_fmt[2];
     uint8_t nview_fmt;
+    uint16_t view_head;              // 1-based slot index into textures.c view_tab (0 = none)
+    uint64_t vram_bytes;             // VMA-allocated (or estimated) VkImage VRAM footprint
+    uint64_t guest_addr, guest_size; // guest VAMM/heap backing range [guest_addr, guest_addr + guest_size)
+    uint64_t last_used_seq;          // vk_pending_seq() at most recent vk_tex() access
+    uint64_t last_used_frame;        // vk_frame_counter() at most recent vk_tex() access
+    NvnTexture *owner;               // owning NvnTexture for O(1) LRU eviction teardown
+    struct TexBackend *lru_prev, *lru_next;  // intrusive LRU list (head = MRU, tail = LRU)
 } TexBackend;
+
+typedef struct {
+    int live_count;
+    uint64_t live_bytes;
+    uint64_t evictable_bytes;
+    uint64_t soft_cap_bytes;
+    uint64_t evicted_count;
+    uint64_t evicted_bytes;
+    uint64_t vamm_swept_count;
+    uint64_t vamm_swept_bytes;
+} VkTexMemStats;
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 VkFormat vk_format(uint32_t nvn_format);
@@ -148,6 +166,12 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_defer_buffer(VkBuffer b, VkDeviceMemory m);  // raw memory (an import); destroyed once the pending submission is done
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
+void vk_tex_frame_evict(void);        // frame-boundary LRU eviction of cold CPU-uploaded textures under VRAM pressure
+bool vk_textures_has_in_range(uint64_t addr, uint64_t size);
+uint64_t vk_textures_unmap_sweep(uint64_t addr, uint64_t size);
+void vk_tex_memory_stats(VkTexMemStats *out);
+void vk_tex_set_budget_override_for_test(int64_t bytes);  // -1 = default/env, 0 = disabled, >0 = fixed soft cap
+bool vk_alias_involves(const NvnTexture *t);
 uint64_t vk_frame_counter(void);
 
 // ---- shaders / pipelines (shaders.c)

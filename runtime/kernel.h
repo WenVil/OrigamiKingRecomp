@@ -28,7 +28,8 @@ struct KThread {
 #endif
     uint64_t entry, tlr, id;
     uint32_t handle;
-    int prio, core;
+    int prio, core, ideal_core;
+    uint64_t core_mask;
     bool cancel, in_sync_wait;
     bool is_main;  // the process's main thread (kernel_create_main_thread)
     // wait state (protected by g_klock)
@@ -78,6 +79,8 @@ void kernel_dump_threads(const char *prefix);
 void kernel_hang_hooks(bool (*check)(uint64_t limit_ns, char *why, size_t n), void (*state)(const char *prefix));
 uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
 void kernel_set_npdm_info(uint64_t program_id, uint32_t system_resource_size);
+uint64_t kernel_program_id(void);
+void kernel_set_npdm_core_mask(uint64_t allowed_core_mask, int default_core);
 // Sparse VAMM region queries & pre-decommit synchronization for host-imported GPU buffers (exec.c).
 uint64_t kernel_vamm_epoch(void);
 bool kernel_vamm_find(uint64_t addr, uint64_t *out_addr, uint64_t *out_size);

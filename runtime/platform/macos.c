@@ -165,6 +165,10 @@ void plat_thread_guest(int prio) {
     if (on < 0) on = !getenv("LARECOMP_THREAD_QOS") || atoi(getenv("LARECOMP_THREAD_QOS")) != 0;
     if (on) pthread_set_qos_class_self_np(prio <= 44 ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
 }
+void plat_thread_set_priority(uintptr_t handle, int prio) { if (!handle) plat_thread_guest(prio); }
+void plat_thread_set_core_mask(uintptr_t handle, uint64_t guest_core_mask) { (void)handle; (void)guest_core_mask; }
+uint64_t plat_horizon_host_mask(uint64_t guest_core_mask) { (void)guest_core_mask; return 0; }
+uint64_t plat_horizon_render_cpu_set_mask(void) { return 0; }
 
 bool plat_exe_path(char *buf, size_t size) {
     uint32_t len = (uint32_t)size;
