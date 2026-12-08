@@ -2,6 +2,8 @@
 
 # OrigamiKingRecomp（《纸片马里奥：折纸国王》PC 静态重编译版）
 
+<a href="https://recomplauncher.com/game/origamikingrecomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 基于 [`13SentinelsRecomp`](https://github.com/WenVil/13SentinelsRecomp) 与上游 [`peiikai/LASRecomp`](https://github.com/peiikai/LASRecomp) 构建的 **《纸片马里奥：折纸国王》**（Nintendo Switch）Windows x86-64 / 原生 Vulkan 1.3 静态重编译移植项目。
 
 ---

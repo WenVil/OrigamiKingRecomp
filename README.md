@@ -2,6 +2,8 @@
 
 # OrigamiKingRecomp
 
+<a href="https://recomplauncher.com/game/origamikingrecomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Windows PC static recompilation port of **Paper Mario: The Origami King** (Nintendo Switch) with a native x86-64 / Vulkan 1.3 runtime, derived from [`13SentinelsRecomp`](https://github.com/WenVil/13SentinelsRecomp) and upstream [`peiikai/LASRecomp`](https://github.com/peiikai/LASRecomp).
 
 ---
